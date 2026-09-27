@@ -4,23 +4,21 @@ The POC sends simulated vehicles through standalone Go drivers into XACT. **XACT
 
 ## Run with XACT
 
-XACT's NATS server must be reachable from the driver. Set `NATS_INTERNAL_PASSWORD` to the same value in XACT and the driver. XACT binds NATS to `127.0.0.1:4222` by default, so the driver can use that address when both processes run on the same machine.
-
-In one terminal, start the public bus driver:
+XACT's NATS server must be reachable from the driver. Start XACT first, then run these commands in separate terminals:
 
 ```sh
-export FLEET_INGEST_TOKEN=choose-a-driver-token
-export NATS_INTERNAL_PASSWORD=the-password-configured-in-XACT
-export NATS_URL=nats://127.0.0.1:4222
-export XACT_TENANT=default
-go run ./cmd/public-bus
+./start-driver.sh
+./start-simulator.sh
 ```
 
-In another terminal, start 20 simulated vehicles:
+The scripts run from any working directory. Either script creates an ignored `.env` with a random `FLEET_INGEST_TOKEN` if needed; both use that token. The driver uses `NATS_INTERNAL_PASSWORD` from the environment or from the sibling `../XACT/server/.env` file. Set `XACT_ENV_FILE` to use a different XACT configuration file. XACT binds NATS to `127.0.0.1:4222` by default.
+
+To connect to XACT on another host or use another organisation, set `NATS_URL` and `XACT_TENANT` in `.env` or the environment. For example:
 
 ```sh
-export FLEET_INGEST_TOKEN=choose-a-driver-token
-go run ./cmd/simulator -count 20
+export NATS_URL=nats://127.0.0.1:4222
+export XACT_TENANT=default
+./start-driver.sh
 ```
 
 The routes are illustrative corridors through Roseau, Dominica, not verified public bus routes. The simulator posts to the public bus driver's `http://localhost:8091/api/telemetry`. Port 8091 has no map page.
@@ -29,11 +27,11 @@ In XACT, add a device layer to a standard **Area Map** widget. Use the path patt
 
 | Driver | Command | Default port | Simulator `-kind` |
 | --- | --- | --- | --- |
-| Generic fleet | `go run ./cmd/fleet-tracking` | 8090 | `fleet` |
-| Public bus | `go run ./cmd/public-bus` | 8091 | `public_bus` |
-| Minibus | `go run ./cmd/minibus` | 8092 | `minibus` |
+| Generic fleet | `./start-driver.sh fleet-tracking` | 8090 | `fleet` |
+| Public bus | `./start-driver.sh` | 8091 | `public_bus` |
+| Minibus | `./start-driver.sh minibus` | 8092 | `minibus` |
 
-Set `FLEET_LISTEN_ADDR` to change a driver's listening address. For the other drivers, pass `-url http://localhost:<port> -kind <kind>` to the simulator and use `FLEET.*` or `MINIBUS.*` as the XACT device layer pattern.
+`start-simulator.sh` defaults to 20 public buses at `http://127.0.0.1:8091`. Set `FLEET_LISTEN_ADDR` to change a driver's listening address. Set `SIMULATOR_URL`, `SIMULATOR_KIND`, or `SIMULATOR_COUNT` for other drivers, or pass the simulator's flags to the script. Use `FLEET.*` or `MINIBUS.*` as the XACT device layer pattern for those drivers.
 
 ## Mobile telemetry API
 
