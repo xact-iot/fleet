@@ -1,0 +1,71 @@
+package xact
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"fleet-tracking/internal/fleet"
+	nats "github.com/nats-io/nats.go"
+)
+
+type fakeRequester struct {
+	subject string
+	data    []byte
+	reply   string
+}
+
+func (f *fakeRequester) RequestWithContext(_ context.Context, subject string, data []byte) (*nats.Msg, error) {
+	f.subject, f.data = subject, data
+	return &nats.Msg{Data: []byte(f.reply)}, nil
+}
+
+func TestPublishesNormalizedEventToXACT(t *testing.T) {
+	conn := &fakeRequester{reply: `{"status":"accepted"}`}
+	p, err := NewPublisher(conn, "default", "roseau")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC)
+	v := fleet.Vehicle{Telemetry: fleet.Telemetry{ID: "BUS-01", Kind: fleet.Bus, Lat: 15.3, Lon: -61.39, SpeedKPH: 25, Status: "in_service", ObservedAt: observed}, HeadingDeg: 360, Estimated: true}
+	if err := p.Publish(context.Background(), v); err != nil {
+		t.Fatal(err)
+	}
+	if conn.subject != "xact.internal.ingest_request.default.zone.roseau.PUBLIC_BUS.BUS-01" {
+		t.Fatalf("subject = %q", conn.subject)
+	}
+	var event ingestEvent
+	if err := json.Unmarshal(conn.data, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Tenant != "default" || event.Zone != "roseau" || event.DeviceType != "PUBLIC_BUS" || event.DeviceName != "BUS-01" {
+		t.Fatalf("routing = %+v", event)
+	}
+	meta := event.TagData.Groups["meta"]
+	if meta["lat"] != 15.3 || meta["lon"] != -61.39 || meta["orientation"] != float64(360) || meta["online"] != true || meta["estimated"] != true || meta["ts"] != float64(observed.UnixMilli()) {
+		t.Fatalf("meta = %+v", meta)
+	}
+	if event.TagData.Groups["status"]["speed_kph"] != float64(25) || event.TagData.TSUnixMilli == 0 {
+		t.Fatalf("tag data = %+v", event.TagData)
+	}
+}
+
+func TestRejectsNATSReplyAndUnsafeSubject(t *testing.T) {
+	conn := &fakeRequester{reply: `{"status":"busy","error":"queue full"}`}
+	p, err := NewPublisher(conn, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := fleet.Vehicle{Telemetry: fleet.Telemetry{ID: "BUS-01", Kind: fleet.Bus, ObservedAt: time.Now()}}
+	if err := p.Publish(context.Background(), v); err == nil {
+		t.Fatal("busy reply accepted")
+	}
+	v.ID = "BUS.01"
+	if err := p.Publish(context.Background(), v); err == nil {
+		t.Fatal("unsafe subject accepted")
+	}
+	if _, err := NewPublisher(conn, "bad.tenant", ""); err == nil {
+		t.Fatal("unsafe tenant accepted")
+	}
+}

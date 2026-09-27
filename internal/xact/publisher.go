@@ -1,0 +1,130 @@
+package xact
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"fleet-tracking/internal/fleet"
+	nats "github.com/nats-io/nats.go"
+)
+
+const ingestPrefix = "xact.internal.ingest_request."
+
+var subjectToken = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+type requester interface {
+	RequestWithContext(context.Context, string, []byte) (*nats.Msg, error)
+}
+
+type Publisher struct {
+	conn   requester
+	tenant string
+	zone   string
+}
+
+type tagData struct {
+	Groups      map[string]map[string]any
+	DirectTags  map[string]any
+	TSUnixMilli int64
+}
+
+type ingestEvent struct {
+	Tenant     string  `json:"tenant"`
+	Zone       string  `json:"zone"`
+	DeviceType string  `json:"device_type"`
+	DeviceName string  `json:"device_name"`
+	TagData    tagData `json:"tag_data"`
+}
+
+type ingestReply struct {
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+func NewPublisher(conn requester, tenant, zone string) (*Publisher, error) {
+	if conn == nil || !subjectToken.MatchString(tenant) || (zone != "" && !subjectToken.MatchString(zone)) {
+		return nil, errors.New("invalid NATS connection, tenant, or zone")
+	}
+	return &Publisher{conn: conn, tenant: tenant, zone: zone}, nil
+}
+
+func ConnectFromEnv() (*Publisher, func(), error) {
+	password := os.Getenv("NATS_INTERNAL_PASSWORD")
+	if password == "" {
+		return nil, nil, errors.New("NATS_INTERNAL_PASSWORD is required")
+	}
+	tenant := os.Getenv("XACT_TENANT")
+	if tenant == "" {
+		tenant = "default"
+	}
+	zone := os.Getenv("XACT_ZONE")
+	if !subjectToken.MatchString(tenant) || (zone != "" && !subjectToken.MatchString(zone)) {
+		return nil, nil, errors.New("XACT_TENANT or XACT_ZONE contains invalid NATS subject characters")
+	}
+	serverURL := os.Getenv("NATS_URL")
+	if serverURL == "" {
+		serverURL = nats.DefaultURL
+	}
+	nc, err := nats.Connect(serverURL,
+		nats.Name("fleet-tracking-driver"),
+		nats.UserInfo("internal", password),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(2*time.Second),
+		nats.Timeout(5*time.Second),
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("connect to XACT NATS: %w", err)
+	}
+	p, err := NewPublisher(nc, tenant, zone)
+	if err != nil {
+		nc.Close()
+		return nil, nil, err
+	}
+	return p, nc.Close, nil
+}
+
+func (p *Publisher) Publish(ctx context.Context, v fleet.Vehicle) error {
+	if !subjectToken.MatchString(v.ID) || !fleet.ValidKind(v.Kind) {
+		return errors.New("invalid device name or kind for NATS subject")
+	}
+	deviceType := strings.ToUpper(string(v.Kind))
+	subject := ingestPrefix + p.tenant
+	if p.zone != "" {
+		subject += ".zone." + p.zone
+	}
+	subject += "." + deviceType + "." + v.ID
+	event := ingestEvent{
+		Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: v.ID,
+		TagData: tagData{
+			Groups: map[string]map[string]any{
+				"meta":   {"lat": v.Lat, "lon": v.Lon, "orientation": v.HeadingDeg, "online": !v.Stale, "ts": v.ObservedAt.UnixMilli(), "estimated": v.Estimated},
+				"status": {"speed_kph": v.SpeedKPH, "state": v.Status, "problem": v.Problem, "stale": v.Stale, "kind": string(v.Kind)},
+			},
+			TSUnixMilli: time.Now().UnixMilli(),
+		},
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	message, err := p.conn.RequestWithContext(requestCtx, subject, data)
+	if err != nil {
+		return fmt.Errorf("NATS ingest request: %w", err)
+	}
+	var reply ingestReply
+	if err := json.Unmarshal(message.Data, &reply); err != nil {
+		return fmt.Errorf("invalid NATS ingest reply: %w", err)
+	}
+	if reply.Status != "accepted" {
+		return fmt.Errorf("NATS ingest %s: %s", reply.Status, reply.Error)
+	}
+	return nil
+}
