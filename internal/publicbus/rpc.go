@@ -1,0 +1,512 @@
+package publicbus
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"fleet-tracking/internal/busconfig"
+	"fleet-tracking/internal/businput"
+	"fleet-tracking/internal/gtfs"
+	nats "github.com/nats-io/nats.go"
+)
+
+type Request struct {
+	Version  int             `json:"version"`
+	ID       string          `json:"request_id"`
+	Session  string          `json:"session"`
+	Revision *int64          `json:"revision"`
+	Payload  json.RawMessage `json:"payload"`
+}
+type Response struct {
+	OK       bool      `json:"ok"`
+	ID       string    `json:"request_id"`
+	Revision int64     `json:"revision"`
+	Data     any       `json:"data,omitempty"`
+	Error    *RPCError `json:"error,omitempty"`
+}
+type RPCError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (a *App) configMessage(m *nats.Msg) {
+	var req Request
+	if len(m.Data) > 64<<10 || json.Unmarshal(m.Data, &req) != nil {
+		return
+	}
+	op := m.Subject[strings.LastIndexByte(m.Subject, '.')+1:]
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+	defer cancel()
+	res := a.Handle(ctx, op, req, m.Reply)
+	raw, _ := json.Marshal(res)
+	m.Respond(raw)
+}
+func (a *App) Handle(ctx context.Context, op string, req Request, replySubject string) Response {
+	res := Response{ID: req.ID}
+	fail := func(code string, e error) Response { res.Error = &RPCError{code, e.Error()}; return res }
+	if req.Version != 1 || req.ID == "" || len(req.ID) > 128 {
+		return fail("invalid", errors.New("invalid request envelope"))
+	}
+	if a.Authorizer == nil {
+		return fail("unavailable", errors.New("authorization unavailable"))
+	}
+	session, e := a.Authorizer.Session(ctx, req.Session)
+	if e != nil {
+		return fail("unauthorized", e)
+	}
+	if session.ApplicationID != "public_bus" || session.Resource != "public-bus-config" || session.Tenant != a.Tenant || session.UserID == "" || !session.ExpiresAt.After(time.Now()) || session.InboxPrefix == "" || !strings.HasPrefix(replySubject, session.InboxPrefix+".") {
+		return fail("forbidden", errors.New("session, scope or reply inbox mismatch"))
+	}
+	write := false
+	switch op {
+	case "get_status", "list_stops", "list_routes", "list_schedule", "list_archives":
+	case "import_start", "activate", "rollback", "set_override", "set_source", "set_assignment":
+		write = true
+	default:
+		return fail("invalid", errors.New("unknown operation"))
+	}
+	action := "read"
+	if write {
+		action = "manage"
+	}
+	if !session.Permissions[action] {
+		return fail("forbidden", errors.New("permission required: "+action))
+	}
+	state, e := a.Store.State(ctx)
+	if e != nil {
+		return fail("unavailable", e)
+	}
+	res.Revision = state.Revision
+	if !write {
+		data, e := a.read(ctx, op, req.Payload, state)
+		if e != nil {
+			return fail(configError(e), e)
+		}
+		res.OK = true
+		res.Data = data
+		return res
+	}
+	if req.Revision == nil {
+		return fail("invalid", errors.New("expected revision required"))
+	}
+	data, e := a.mutate(ctx, op, req, session.UserID, state)
+	if e != nil {
+		return fail(configError(e), e)
+	}
+	var stored struct {
+		Revision int64 `json:"revision"`
+		Data     any   `json:"data"`
+	}
+	if e = json.Unmarshal(data, &stored); e != nil {
+		return fail("unavailable", e)
+	}
+	res.OK = true
+	res.Revision = stored.Revision
+	res.Data = stored.Data
+	return res
+}
+
+type Filter struct {
+	DatasetID string `json:"dataset_id"`
+	Query     string `json:"query"`
+	RouteID   string `json:"route_id"`
+	StopID    string `json:"stop_id"`
+	Date      string `json:"date"`
+	Offset    int    `json:"offset"`
+	Limit     int    `json:"limit"`
+}
+
+func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state busconfig.State) (any, error) {
+	if op == "get_status" {
+		datasets, e := a.Store.Datasets(ctx)
+		if e != nil {
+			return nil, e
+		}
+		jobs, e := a.Store.Jobs(ctx)
+		if e != nil {
+			return nil, e
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		reporters := sortedValues(a.reporters)
+		for i := range reporters {
+			reporters[i].TokenHash = ""
+		}
+		return map[string]any{"state": state, "datasets": datasets, "jobs": jobs, "sources": sortedValues(a.sources), "reporters": reporters, "assignments": sortedValues(a.assignments), "feeds": a.Feeds, "environment": a.Environment, "last_seen": a.lastSeen, "active": a.engine.Dataset != nil}, nil
+	}
+	if op == "list_archives" {
+		files, e := os.ReadDir(a.ImportDir)
+		if e != nil && os.IsNotExist(e) {
+			return []string{}, nil
+		}
+		if e != nil {
+			return nil, e
+		}
+		out := []string{}
+		for _, v := range files {
+			if !v.IsDir() && strings.HasSuffix(strings.ToLower(v.Name()), ".zip") && v.Type()&os.ModeSymlink == 0 {
+				out = append(out, v.Name())
+			}
+		}
+		return out, nil
+	}
+	var f Filter
+	if len(raw) > 0 {
+		if e := json.Unmarshal(raw, &f); e != nil {
+			return nil, e
+		}
+	}
+	if f.Limit <= 0 || f.Limit > 100 {
+		f.Limit = 50
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+	a.mu.Lock()
+	d := a.engine.Dataset
+	routeOverrides := a.routeOverrides
+	stopOverrides := a.stopOverrides
+	a.mu.Unlock()
+	if f.DatasetID != "" && (d == nil || d.ID != f.DatasetID) {
+		var e error
+		d, e = a.Store.Dataset(ctx, f.DatasetID)
+		if e != nil {
+			return nil, e
+		}
+	}
+	if d == nil {
+		return map[string]any{"rows": []any{}, "total": 0}, nil
+	}
+	query := strings.ToLower(f.Query)
+	matches := func(v string) bool { return strings.Contains(strings.ToLower(v), query) }
+	rows := []any{}
+	total := 0
+	add := func(build func() any) {
+		if total >= f.Offset && total < f.Offset+f.Limit {
+			rows = append(rows, build())
+		}
+		total++
+	}
+	switch op {
+	case "list_routes":
+		for _, id := range gtfs.SortedKeys(d.Routes) {
+			r := d.Routes[id]
+			if !matches(r.ID + " " + r.Name()) {
+				continue
+			}
+			override, exists := routeOverrides[id]
+			on := !exists || override.Enabled
+			add(func() any {
+				return map[string]any{"id": r.ID, "name": r.Name(), "short_name": r.ShortName, "long_name": r.LongName, "type": r.Type, "enabled": on, "display_name": override.Name}
+			})
+		}
+	case "list_stops":
+		membership := map[string]map[string]bool{}
+		for _, t := range d.Trips {
+			for _, st := range t.Stops {
+				if membership[st.StopID] == nil {
+					membership[st.StopID] = map[string]bool{}
+				}
+				membership[st.StopID][t.RouteID] = true
+			}
+		}
+		for _, id := range gtfs.SortedKeys(d.Stops) {
+			s := d.Stops[id]
+			if !matches(s.ID+" "+s.Code+" "+s.Name) || s.LocationType != 0 {
+				continue
+			}
+			if f.RouteID != "" && !membership[id][f.RouteID] {
+				continue
+			}
+			o, exists := stopOverrides[id]
+			add(func() any {
+				return map[string]any{"id": s.ID, "code": s.Code, "name": s.Name, "lat": s.Lat, "lon": s.Lon, "routes": gtfs.SortedKeys(membership[id]), "enabled": !exists || o.Enabled, "display_name": o.Name, "device_id": DeviceID("stop", id)}
+			})
+		}
+	case "list_schedule":
+		if f.Date != "" {
+			if _, e := time.Parse("2006-01-02", f.Date); e != nil {
+				return nil, errors.New("invalid service date")
+			}
+		}
+		for _, id := range gtfs.SortedKeys(d.Trips) {
+			t := d.Trips[id]
+			if f.RouteID != "" && t.RouteID != f.RouteID {
+				continue
+			}
+			if f.Date != "" && !d.ServiceActive(t.ServiceID, f.Date) {
+				continue
+			}
+			if !matches(id + " " + t.Headsign) {
+				continue
+			}
+			for _, st := range t.Stops {
+				if f.StopID != "" && st.StopID != f.StopID {
+					continue
+				}
+				add(func() any {
+					return map[string]any{"trip_id": id, "route_id": t.RouteID, "service_id": t.ServiceID, "headsign": t.Headsign, "stop_id": st.StopID, "stop_name": d.Stops[st.StopID].Name, "sequence": st.Sequence, "arrival": gtfs.FormatTime(st.Arrival), "departure": gtfs.FormatTime(st.Departure), "pickup": st.Pickup}
+				})
+			}
+		}
+	}
+	return map[string]any{"rows": rows, "total": total, "offset": f.Offset, "limit": f.Limit, "dataset_id": d.ID}, nil
+}
+
+type ImportRequest struct {
+	SourceID string   `json:"source_id"`
+	Archive  string   `json:"archive"`
+	RouteIDs []string `json:"route_ids"`
+	BusTypes []int    `json:"bus_types"`
+}
+
+func (a *App) mutate(ctx context.Context, op string, req Request, actor string, state busconfig.State) (json.RawMessage, error) {
+	var v map[string]json.RawMessage
+	if e := json.Unmarshal(req.Payload, &v); e != nil {
+		return nil, e
+	}
+	var target string
+	var jobID string
+	var importReq ImportRequest
+	var override struct {
+		Kind    string `json:"kind"`
+		ID      string `json:"id"`
+		Enabled bool   `json:"enabled"`
+		Name    string `json:"name"`
+	}
+	var src Source
+	var assignment Assignment
+	switch op {
+	case "import_start":
+		if e := json.Unmarshal(req.Payload, &importReq); e != nil {
+			return nil, e
+		}
+		if _, e := a.importLocation(importReq); e != nil {
+			return nil, e
+		}
+		jobID = busconfig.ID()
+	case "activate", "rollback":
+		if op == "rollback" {
+			target = state.Previous
+		} else {
+			json.Unmarshal(v["dataset_id"], &target)
+		}
+		if target == "" {
+			return nil, errors.New("dataset required")
+		}
+		d, e := a.Store.Dataset(ctx, target)
+		if e != nil {
+			return nil, e
+		}
+		loc, e := d.Timezone()
+		if e != nil {
+			return nil, e
+		}
+		today := time.Now().In(loc).Format("2006-01-02")
+		if today < d.Start || today > d.End {
+			return nil, errors.New("dataset does not cover the current service date; keep it staged")
+		}
+	case "set_override":
+		if e := json.Unmarshal(req.Payload, &override); e != nil {
+			return nil, e
+		}
+		if override.Kind != "route" && override.Kind != "stop" {
+			return nil, errors.New("override kind must be route or stop")
+		}
+		if len(override.Name) > 256 {
+			return nil, errors.New("display name too long")
+		}
+		a.mu.Lock()
+		d := a.engine.Dataset
+		ok := false
+		if d != nil {
+			if override.Kind == "route" {
+				_, ok = d.Routes[override.ID]
+			} else {
+				_, ok = d.Stops[override.ID]
+			}
+		}
+		a.mu.Unlock()
+		if !ok {
+			return nil, errors.New("unknown configured item; import it first")
+		}
+	case "set_source":
+		if e := json.Unmarshal(req.Payload, &src); e != nil {
+			return nil, e
+		}
+		if e := ValidateSource(src, a.Environment); e != nil {
+			return nil, e
+		}
+	case "set_assignment":
+		if e := json.Unmarshal(req.Payload, &assignment); e != nil {
+			return nil, e
+		}
+		if !businput.Token.MatchString(assignment.ID) || assignment.VehicleID == "" || assignment.ValidTo.Before(assignment.ValidFrom) || assignment.ValidTo.Sub(assignment.ValidFrom) > 48*time.Hour {
+			return nil, errors.New("assignment needs a valid ID and a time window up to 48 hours")
+		}
+		a.mu.Lock()
+		d := a.engine.Dataset
+		reporter, ok := a.reporters[assignment.ReporterID]
+		validTrip := d != nil && d.Trips[assignment.Trip.TripID] != nil
+		if validTrip {
+			validTrip = d.ServiceActive(d.Trips[assignment.Trip.TripID].ServiceID, assignment.Trip.ServiceDate)
+		}
+		for _, other := range a.assignments {
+			if other.ID != assignment.ID && other.VehicleID == assignment.VehicleID && assignment.ValidFrom.Before(other.ValidTo) && other.ValidFrom.Before(assignment.ValidTo) {
+				validTrip = false
+			}
+		}
+		a.mu.Unlock()
+		if !ok || !reporter.Enabled || reporter.VehicleID != assignment.VehicleID || !validTrip {
+			return nil, errors.New("reporter/vehicle/trip mismatch or overlapping assignment")
+		}
+	}
+	answer, e := a.Store.Mutate(ctx, actor, req.ID, op, *req.Revision, json.RawMessage(req.Payload), func(tx *sql.Tx, revision int64) (any, error) {
+		switch op {
+		case "import_start":
+			now := time.Now().UnixMilli()
+			raw, _ := json.Marshal(importReq)
+			_, e := a.Store.TxExec(ctx, tx, `INSERT INTO import_job(id,status,actor,created_at_ms,updated_at_ms,request_json) VALUES(?,'queued',?,?,?,?)`, jobID, actor, now, now, string(raw))
+			return map[string]any{"job_id": jobID}, e
+		case "activate", "rollback":
+			_, e := a.Store.TxExec(ctx, tx, `UPDATE configuration SET previous_dataset=active_dataset,active_dataset=? WHERE id=1`, target)
+			return map[string]any{"dataset_id": target, "synchronization": "pending"}, e
+		case "set_override":
+			return override, a.Store.SetValue(ctx, tx, override.Kind, override.ID, Override{override.Enabled, override.Name})
+		case "set_source":
+			return src, a.Store.SetValue(ctx, tx, "source", src.ID, src)
+		case "set_assignment":
+			return assignment, a.Store.SetValue(ctx, tx, "assignment", assignment.ID, assignment)
+		}
+		return nil, errors.New("unsupported mutation")
+	})
+	if e != nil {
+		return nil, e
+	}
+	if op == "import_start" {
+		var saved struct {
+			Data struct {
+				JobID string `json:"job_id"`
+			} `json:"data"`
+		}
+		json.Unmarshal(answer, &saved)
+		if saved.Data.JobID == jobID {
+			a.worker.Add(1)
+			go func() { defer a.worker.Done(); a.runImport(jobID, importReq) }()
+		}
+	} else {
+		if e = a.Reload(ctx); e != nil {
+			return nil, fmt.Errorf("configuration committed; reload failed: %w", e)
+		}
+	}
+	return answer, nil
+}
+func (a *App) importLocation(req ImportRequest) (string, error) {
+	if req.SourceID != "" && req.Archive != "" {
+		return "", errors.New("choose a configured source or local archive")
+	}
+	if req.SourceID != "" {
+		for _, v := range a.Feeds {
+			if v.ID == req.SourceID {
+				return v.URL, nil
+			}
+		}
+		return "", errors.New("unknown configured feed")
+	}
+	if req.Archive == "" || filepath.Base(req.Archive) != req.Archive || strings.ContainsAny(req.Archive, "\\\x00") {
+		return "", errors.New("invalid staged archive ID")
+	}
+	root, e := filepath.Abs(a.ImportDir)
+	if e != nil {
+		return "", e
+	}
+	p, e := filepath.EvalSymlinks(filepath.Join(root, req.Archive))
+	if e != nil {
+		return "", e
+	}
+	if filepath.Dir(p) != root {
+		return "", errors.New("archive escapes import directory")
+	}
+	return p, nil
+}
+func (a *App) runImport(id string, req ImportRequest) {
+	a.importMu.Lock()
+	defer a.importMu.Unlock()
+	ctx := a.ctx
+	a.Store.SetJob(ctx, id, "running", "", "")
+	location, e := a.importLocation(req)
+	if e != nil {
+		a.Store.SetJob(ctx, id, "failed", "", e.Error())
+		return
+	}
+	filename := location
+	if strings.HasPrefix(location, "https://") {
+		filename, e = a.download(ctx, location)
+		if e == nil {
+			defer os.Remove(filename)
+		}
+	}
+	var summary busconfig.Summary
+	if e == nil {
+		var d *gtfs.Dataset
+		opt := gtfs.ImportOptions{RouteIDs: req.RouteIDs, BusTypes: req.BusTypes}
+		sort.Strings(opt.RouteIDs)
+		sort.Ints(opt.BusTypes)
+		d, e = gtfs.Import(ctx, filename, opt)
+		if e == nil {
+			summary, e = a.Store.SaveDataset(ctx, d, opt)
+		}
+	}
+	if e != nil {
+		a.Store.SetJob(ctx, id, "failed", "", e.Error())
+		return
+	}
+	a.Store.SetJob(ctx, id, "succeeded", summary.ID, "")
+}
+func (a *App) download(ctx context.Context, source string) (string, error) {
+	origin, e := url.Parse(source)
+	if e != nil {
+		return "", e
+	}
+	client := &http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+		if req.URL.Scheme != "https" || req.URL.Host != origin.Host {
+			return errors.New("feed redirect outside configured origin")
+		}
+		return nil
+	}}
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if e != nil {
+		return "", e
+	}
+	res, e := client.Do(req)
+	if e != nil {
+		return "", errors.New("feed download failed")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return "", fmt.Errorf("feed download HTTP %d", res.StatusCode)
+	}
+	file, e := os.CreateTemp("", "public-bus-*.zip")
+	if e != nil {
+		return "", e
+	}
+	name := file.Name()
+	n, e := io.Copy(file, io.LimitReader(res.Body, (100<<20)+1))
+	closeErr := file.Close()
+	if e != nil || closeErr != nil || n > 100<<20 {
+		os.Remove(name)
+		return "", errors.New("feed download failed or exceeds 100 MiB")
+	}
+	return name, nil
+}

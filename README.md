@@ -2,6 +2,8 @@
 
 The POC sends simulated vehicles through standalone Go drivers into XACT. **XACT's standard Area Map widget is the only map UI.** The drivers serve no website or vehicle feed; their HTTP interface accepts mobile telemetry.
 
+The new public bus application is in `cmd/public-bus`; its [operator guide](docs/public-bus-operations.md), [implemented database schema](docs/public-bus-database-implemented.md) and [shared input contract](docs/public-bus-input-contract.md) describe GTFS configuration, phone telemetry, ETA boards and standalone TransLink/simulator demo sources. Generic XACT integration is prepared as a separate review patch. The existing POC driver and scripts below still run independently.
+
 ## Run with XACT
 
 XACT's NATS server must be reachable from the driver. Start XACT first, then run these commands in separate terminals:

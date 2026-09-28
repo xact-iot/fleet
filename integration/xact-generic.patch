@@ -1,0 +1,641 @@
+diff --git a/server/applications/registry_test.go b/server/applications/registry_test.go
+new file mode 100644
+--- /dev/null
++++ b/server/applications/registry_test.go
+@@ -0,0 +1,43 @@
++package applications
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestManifestRegistrationAndServiceBoundaries(t *testing.T) {
++	root := t.TempDir()
++	if err := os.Mkdir(filepath.Join(root, "applications"), 0700); err != nil {
++		t.Fatal(err)
++	}
++	file := filepath.Join(root, "applications", "demo.json")
++	base := `{"id":"demo","name":"Demo","widgets":["demo-config"],"resource":{"id":"demo-config","permissions":[{"name":"read"}]},"operations":["get_status"],"services":[{"username":"app:demo","password_env":"DEMO_SECRET","publish":["xact.app.v1.alpha.demo.default.ingest.phone","xact.internal.ingest_request.alpha.DEMO.*"],"subscribe":["xact.app.v1.alpha.demo.default.request.*","_INBOX.app_demo.>"]}]}`
++	write := func(s string) {
++		t.Helper()
++		if err := os.WriteFile(file, []byte(s), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write(base)
++	all, err := Load(root)
++	if err != nil || len(all) != 1 {
++		t.Fatalf("valid manifest: %v %#v", err, all)
++	}
++	for _, tc := range []struct{ name, body string }{
++		{"cross app", strings.Replace(base, "xact.app.v1.alpha.demo.default.ingest.phone", "xact.app.v1.alpha.other.default.ingest.phone", 1)},
++		{"cross tenant wildcard", strings.Replace(base, "xact.internal.ingest_request.alpha.DEMO.*", "xact.internal.ingest_request.*.DEMO.*", 1)},
++		{"broad inbox", strings.Replace(base, "_INBOX.app_demo.>", "_INBOX.>", 1)},
++		{"broad publish", strings.Replace(base, "xact.internal.ingest_request.alpha.DEMO.*", ">", 1)},
++		{"trailing json", base + ` {}`},
++		{"duplicate op", strings.Replace(base, `"operations":["get_status"]`, `"operations":["get_status","get_status"]`, 1)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			write(tc.body)
++			if _, err := Load(root); err == nil {
++				t.Fatal("invalid manifest accepted")
++			}
++		})
++	}
++}
+diff --git a/server/applications/registry.go b/server/applications/registry.go
+new file mode 100644
+--- /dev/null
++++ b/server/applications/registry.go
+@@ -0,0 +1,162 @@
++// Package applications loads administrator-installed, domain-independent extension manifests.
++package applications
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++)
++
++var token = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
++
++type Permission struct {
++	Name        string `json:"name"`
++	Description string `json:"description"`
++}
++type Resource struct {
++	ID          string       `json:"id"`
++	Description string       `json:"description"`
++	Permissions []Permission `json:"permissions"`
++}
++type Service struct {
++	Username    string   `json:"username"`
++	PasswordEnv string   `json:"password_env"`
++	Publish     []string `json:"publish"`
++	Subscribe   []string `json:"subscribe"`
++}
++type Manifest struct {
++	ID         string    `json:"id"`
++	Name       string    `json:"name"`
++	Widgets    []string  `json:"widgets"`
++	Resource   Resource  `json:"resource"`
++	Operations []string  `json:"operations"`
++	Services   []Service `json:"services,omitempty"`
++}
++
++func ValidToken(s string) bool { return token.MatchString(s) }
++func Load(root string) ([]Manifest, error) {
++	if root == "" {
++		return nil, nil
++	}
++	files, e := filepath.Glob(filepath.Join(root, "applications", "*.json"))
++	if e != nil {
++		return nil, e
++	}
++	out := []Manifest{}
++	seen := map[string]bool{}
++	users := map[string]bool{}
++	resources := map[string]bool{}
++	for _, f := range files {
++		b, e := os.ReadFile(f)
++		if e != nil {
++			return nil, e
++		}
++		if len(b) > 128<<10 {
++			return nil, fmt.Errorf("application manifest too large")
++		}
++		var m Manifest
++		dec := json.NewDecoder(strings.NewReader(string(b)))
++		dec.DisallowUnknownFields()
++		if e = dec.Decode(&m); e != nil {
++			return nil, fmt.Errorf("manifest %s: %w", filepath.Base(f), e)
++		}
++		var trailing any
++		if e = dec.Decode(&trailing); e != io.EOF {
++			return nil, fmt.Errorf("manifest %s has trailing data", filepath.Base(f))
++		}
++		if !ValidToken(m.ID) || !ValidToken(m.Resource.ID) || seen[m.ID] || resources[m.Resource.ID] {
++			return nil, fmt.Errorf("invalid or duplicate application/resource")
++		}
++		seen[m.ID] = true
++		resources[m.Resource.ID] = true
++		if len(m.Operations) == 0 || len(m.Resource.Permissions) == 0 {
++			return nil, fmt.Errorf("application needs operations and permissions")
++		}
++		operations := map[string]bool{}
++		for _, v := range m.Operations {
++			if !ValidToken(v) || operations[v] {
++				return nil, fmt.Errorf("invalid or duplicate operation")
++			}
++			operations[v] = true
++		}
++		for _, v := range m.Widgets {
++			if !ValidToken(v) {
++				return nil, fmt.Errorf("invalid widget")
++			}
++		}
++		permissions := map[string]bool{}
++		for _, v := range m.Resource.Permissions {
++			if !ValidToken(v.Name) || permissions[v.Name] {
++				return nil, fmt.Errorf("invalid or duplicate permission")
++			}
++			permissions[v.Name] = true
++		}
++		for _, s := range m.Services {
++			if !strings.HasPrefix(s.Username, "app:") || !ValidToken(strings.TrimPrefix(s.Username, "app:")) || users[s.Username] || !ValidToken(s.PasswordEnv) {
++				return nil, fmt.Errorf("invalid or duplicate service identity")
++			}
++			users[s.Username] = true
++			if len(s.Publish) == 0 && len(s.Subscribe) == 0 {
++				return nil, fmt.Errorf("empty service permissions")
++			}
++			for _, subject := range s.Publish {
++				if !validServiceSubject(subject, m.ID, s.Username, true) {
++					return nil, fmt.Errorf("invalid service publish subject")
++				}
++			}
++			for _, subject := range s.Subscribe {
++				if !validServiceSubject(subject, m.ID, s.Username, false) {
++					return nil, fmt.Errorf("invalid service subscribe subject")
++				}
++			}
++		}
++		out = append(out, m)
++	}
++	return out, nil
++}
++func Subject(tenant, app, scope, op string) string {
++	return "xact.app.v1." + tenant + "." + app + "." + scope + ".request." + op
++}
++
++// Service credentials stay inside their registered application namespace.
++// The ingest exception is tenant-specific and publish-only; reply inboxes are
++// limited to the service identity and NATS response permissions cover handlers.
++func validServiceSubject(subject, app, user string, publish bool) bool {
++	if subject == "" || strings.ContainsAny(subject, " \t\r\n") {
++		return false
++	}
++	parts := strings.Split(subject, ".")
++	for i, p := range parts {
++		if p == ">" && i != len(parts)-1 {
++			return false
++		}
++		if p != "*" && p != ">" && !ValidToken(p) {
++			return false
++		}
++	}
++	if !publish && subject == "_INBOX."+strings.ReplaceAll(user, ":", "_")+".>" {
++		return true
++	}
++	if len(parts) == 8 && parts[0] == "xact" && parts[1] == "app" && parts[2] == "v1" && ValidToken(parts[3]) && parts[4] == app && (ValidToken(parts[5]) || parts[5] == "*") && (parts[6] == "request" || parts[6] == "ingest") && (ValidToken(parts[7]) || parts[7] == "*") {
++		return true
++	}
++	if publish && len(parts) >= 5 && parts[0] == "xact" && parts[1] == "internal" && parts[2] == "ingest_request" && ValidToken(parts[3]) {
++		for _, p := range parts[4:] {
++			if p == "*" {
++				continue
++			}
++			if p == ">" {
++				return true
++			}
++			if !ValidToken(p) {
++				return false
++			}
++		}
++		return true
++	}
++	return false
++}
+diff --git a/server/startup/main.go b/server/startup/main.go
+--- a/server/startup/main.go
++++ b/server/startup/main.go
+@@ -70,7 +70,7 @@
+ 	}
+ 
+ 	// Ensure the plugin directory tree exists
+-	for _, sub := range []string{"authentication", "widgets", "map-layer", "themes", "visual-script-nodes"} {
++	for _, sub := range []string{"authentication", "widgets", "map-layer", "themes", "visual-script-nodes", "applications"} {
+ 		if err := os.MkdirAll(filepath.Join(pluginDir, sub), 0o755); err != nil {
+ 			log.Printf("Warning: could not create plugin dir %s/%s: %v", pluginDir, sub, err)
+ 		}
+@@ -128,6 +128,9 @@
+ 	}
+ 
+ 	natsAuth := nats.NewClientAuthenticator(internalPassword)
++	if err := natsAuth.LoadApplicationServices(pluginDir); err != nil {
++		log.Fatalf("Application service configuration: %v", err)
++	}
+ 
+ 	opts := &server.Options{
+ 		Host: natsHost,
+diff --git a/server/rtdb/nats/application_auth.go b/server/rtdb/nats/application_auth.go
+new file mode 100644
+--- /dev/null
++++ b/server/rtdb/nats/application_auth.go
+@@ -0,0 +1,54 @@
++package nats
++
++import (
++	"crypto/subtle"
++	"fmt"
++	"github.com/nats-io/nats-server/v2/server"
++	"github.com/xact-iot/xact/applications"
++	"os"
++	"time"
++)
++
++// LoadApplicationServices grants only explicit administrator-installed subjects.
++func (a *ClientAuthenticator) LoadApplicationServices(root string) error {
++	all, e := applications.Load(root)
++	if e != nil {
++		return e
++	}
++	services := map[string]applications.Service{}
++	for _, m := range all {
++		for _, s := range m.Services {
++			if os.Getenv(s.PasswordEnv) == "" {
++				return fmt.Errorf("service %s requires environment variable %s", s.Username, s.PasswordEnv)
++			}
++			services[s.Username] = s
++		}
++	}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	a.services = services
++	return nil
++}
++func (a *ClientAuthenticator) checkApplication(client server.ClientAuthentication) bool {
++	opts := client.GetOpts()
++	a.mu.RLock()
++	s, ok := a.services[opts.Username]
++	a.mu.RUnlock()
++	if !ok {
++		return false
++	}
++	secret := os.Getenv(s.PasswordEnv)
++	if secret == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(opts.Password)) != 1 {
++		return false
++	}
++	pub := &server.SubjectPermission{Deny: []string{">"}}
++	sub := &server.SubjectPermission{Deny: []string{">"}}
++	if len(s.Publish) > 0 {
++		pub = &server.SubjectPermission{Allow: s.Publish}
++	}
++	if len(s.Subscribe) > 0 {
++		sub = &server.SubjectPermission{Allow: s.Subscribe}
++	}
++	client.RegisterUser(&server.User{Username: s.Username, Permissions: &server.Permissions{Publish: pub, Subscribe: sub, Response: &server.ResponsePermission{MaxMsgs: 1, Expires: 30 * time.Second}}})
++	return true
++}
+diff --git a/server/rtdb/nats/browser_auth_test.go b/server/rtdb/nats/browser_auth_test.go
+--- a/server/rtdb/nats/browser_auth_test.go
++++ b/server/rtdb/nats/browser_auth_test.go
+@@ -181,3 +181,43 @@
+ 		t.Fatal("session expiry did not disconnect browser")
+ 	}
+ }
++
++func TestRegisteredApplicationSubjectsAreTenantAndOperationScoped(t *testing.T) {
++	auth := NewClientAuthenticator("internal-secret")
++	auth.SetBrowserAuthenticator(func(_ context.Context, token string) (BrowserSession, bool) {
++		return BrowserSession{Org: "alpha", UserID: "7", ExpiresAt: time.Now().Add(time.Hour), ApplicationSubjects: []string{"xact.app.v1.alpha.demo.*.request.get_status"}}, token == "session"
++	})
++	s := browserTestBroker(t, auth)
++	errs := make(chan error, 8)
++	browser := browserTestConnect(t, s, "browser", "session", natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, err error) { errs <- err }))
++	worker := browserTestConnect(t, s, "internal", "internal-secret")
++	sub, err := worker.SubscribeSync("xact.app.v1.alpha.demo.default.request.get_status")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = worker.Flush(); err != nil {
++		t.Fatal(err)
++	}
++	if err = browser.Publish("xact.app.v1.alpha.demo.default.request.get_status", []byte("{}")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = sub.NextMsg(time.Second); err != nil {
++		t.Fatalf("registered operation blocked: %v", err)
++	}
++	for _, subject := range []string{"xact.app.v1.beta.demo.default.request.get_status", "xact.app.v1.alpha.other.default.request.get_status", "xact.app.v1.alpha.demo.default.request.set_source", "xact.app.v1.alpha.demo.default.ingest.phone"} {
++		if err = browser.Publish(subject, []byte("{}")); err != nil {
++			t.Fatal(err)
++		}
++		if err = browser.Flush(); err != nil {
++			t.Fatal(err)
++		}
++		select {
++		case e := <-errs:
++			if !strings.Contains(strings.ToLower(e.Error()), "permissions violation") {
++				t.Fatal(e)
++			}
++		case <-time.After(time.Second):
++			t.Fatalf("forbidden subject allowed: %s", subject)
++		}
++	}
++}
+diff --git a/server/rtdb/nats/browser_auth.go b/server/rtdb/nats/browser_auth.go
+--- a/server/rtdb/nats/browser_auth.go
++++ b/server/rtdb/nats/browser_auth.go
+@@ -11,17 +11,19 @@
+ 	"unicode"
+ 
+ 	"github.com/nats-io/nats-server/v2/server"
++	"github.com/xact-iot/xact/applications"
+ )
+ 
+ // BrowserSession is the live, authenticated HTTP session used by a NATS client.
+ // Even system administrators are scoped to the session's current organisation.
+ type BrowserSession struct {
+-	Org          string
+-	UserID       string
+-	ExpiresAt    time.Time
+-	ReadTree     bool
+-	ReadTags     bool
+-	SendCommands bool
++	Org                 string
++	UserID              string
++	ExpiresAt           time.Time
++	ReadTree            bool
++	ReadTags            bool
++	SendCommands        bool
++	ApplicationSubjects []string
+ }
+ 
+ type BrowserAuthenticator func(context.Context, string) (BrowserSession, bool)
+@@ -32,6 +34,7 @@
+ 	internalPassword string
+ 	mu               sync.RWMutex
+ 	browser          BrowserAuthenticator
++	services         map[string]applications.Service
+ }
+ 
+ func NewClientAuthenticator(internalPassword string) *ClientAuthenticator {
+@@ -46,6 +49,9 @@
+ 
+ func (a *ClientAuthenticator) Check(client server.ClientAuthentication) bool {
+ 	opts := client.GetOpts()
++	if strings.HasPrefix(opts.Username, "app:") {
++		return a.checkApplication(client)
++	}
+ 	if opts.Username == "internal" {
+ 		if a.internalPassword == "" || subtle.ConstantTimeCompare([]byte(opts.Password), []byte(a.internalPassword)) != 1 {
+ 			return false
+@@ -87,6 +93,12 @@
+ 	if session.SendCommands {
+ 		permissions.Publish = &server.SubjectPermission{Allow: []string{CommandSubjectPrefix + session.Org + ".>"}}
+ 	}
++	if len(session.ApplicationSubjects) > 0 {
++		if len(permissions.Publish.Allow) == 0 {
++			permissions.Publish = &server.SubjectPermission{}
++		}
++		permissions.Publish.Allow = append(permissions.Publish.Allow, session.ApplicationSubjects...)
++	}
+ 	client.RegisterUser(&server.User{
+ 		Username:           "browser:" + session.Org + ":" + session.UserID,
+ 		Permissions:        permissions,
+diff --git a/server/rtdb/api/handlers_applications.go b/server/rtdb/api/handlers_applications.go
+new file mode 100644
+--- /dev/null
++++ b/server/rtdb/api/handlers_applications.go
+@@ -0,0 +1,126 @@
++package api
++
++import (
++	"context"
++	"encoding/json"
++	"github.com/go-chi/chi/v5"
++	"github.com/xact-iot/xact/applications"
++	"github.com/xact-iot/xact/rtdb/nats"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++)
++
++func (s *Server) applicationManifests() ([]applications.Manifest, error) {
++	return applications.Load(s.pluginDir)
++}
++func (s *Server) handleApplications(w http.ResponseWriter, r *http.Request) {
++	all, e := s.applicationManifests()
++	if e != nil {
++		http.Error(w, "application registration unavailable", 503)
++		return
++	}
++	if all == nil {
++		all = []applications.Manifest{}
++	}
++	for i := range all {
++		all[i].Services = nil
++	}
++	w.Header().Set("Cache-Control", "no-store")
++	json.NewEncoder(w).Encode(all)
++}
++
++// Reload live organisation roles; application authorization must not trust roles
++// captured at login after an administrator has revoked them.
++func (s *Server) applicationContext(ctx context.Context, c *JWTClaims) (context.Context, *JWTClaims, bool) {
++	if c == nil || s.db == nil || c.TokenType == "agent" {
++		return ctx, nil, false
++	}
++	id, e := strconv.Atoi(c.UserID)
++	if e != nil {
++		return ctx, nil, false
++	}
++	user, e := s.db.GetUserByID(ctx, id)
++	if e != nil || user == nil || !user.Active {
++		return ctx, nil, false
++	}
++	fresh := *c
++	fresh.Roles = nil
++	for _, o := range user.Orgs {
++		if o.OrgName == c.TenantID {
++			fresh.Roles = append(fresh.Roles, o.Roles...)
++		}
++		if claimsHasSystemAdmin(c) {
++			for _, role := range o.Roles {
++				if strings.EqualFold(role, "SystemAdmin") {
++					fresh.Roles = append(fresh.Roles, "SystemAdmin")
++				}
++			}
++		}
++	}
++	if len(fresh.Roles) == 0 {
++		return ctx, nil, false
++	}
++	return context.WithValue(ctx, claimsContextKey, &fresh), &fresh, true
++}
++func (s *Server) handleApplicationSession(w http.ResponseWriter, r *http.Request) {
++	c, ok := GetClaimsFromContext(r.Context())
++	if !ok {
++		unauthorized(w)
++		return
++	}
++	ctx, c, ok := s.applicationContext(r.Context(), c)
++	if !ok {
++		unauthorized(w)
++		return
++	}
++	all, e := s.applicationManifests()
++	if e != nil {
++		http.Error(w, "application registration unavailable", 503)
++		return
++	}
++	for _, m := range all {
++		if m.ID != chi.URLParam(r, "application") {
++			continue
++		}
++		grants := map[string]bool{}
++		for _, p := range m.Resource.Permissions {
++			grants[p.Name] = s.checkUIPermission(ctx, m.Resource.ID, p.Name)
++		}
++		expires := time.Time{}
++		if c.ExpiresAt != nil {
++			expires = c.ExpiresAt.Time
++		}
++		w.Header().Set("Cache-Control", "no-store")
++		json.NewEncoder(w).Encode(map[string]any{"application_id": m.ID, "user_id": c.UserID, "tenant": c.TenantID, "roles": c.Roles, "resource": m.Resource.ID, "permissions": grants, "widgets": m.Widgets, "expires_at": expires, "inbox_prefix": nats.BrowserInboxPrefix(requestBearer(r))})
++		return
++	}
++	http.NotFound(w, r)
++}
++func (s *Server) applicationSubjects(ctx context.Context, c *JWTClaims) []string {
++	ctx, c, ok := s.applicationContext(ctx, c)
++	if !ok {
++		return nil
++	}
++	all, e := s.applicationManifests()
++	if e != nil {
++		return nil
++	}
++	out := []string{}
++	for _, m := range all {
++		allowed := false
++		for _, p := range m.Resource.Permissions {
++			if s.checkUIPermission(ctx, m.Resource.ID, p.Name) {
++				allowed = true
++				break
++			}
++		}
++		if allowed {
++			for _, op := range m.Operations {
++				out = append(out, applications.Subject(c.TenantID, m.ID, "*", op))
++			}
++		}
++	}
++	return out
++}
+diff --git a/server/rtdb/api/server.go b/server/rtdb/api/server.go
+--- a/server/rtdb/api/server.go
++++ b/server/rtdb/api/server.go
+@@ -415,6 +415,9 @@
+ 		r.Use(JSONContentType)
+ 		api := newAPIRoutes(r, &s.openAPIRoutes, "", false)
+ 
++		// Generic extension discovery and current session permissions.
++		api.Get("/api/v1/applications", handlerWithSchema(s.handleApplications, nil, []map[string]any{}, "applications"))
++		api.Get("/api/v1/applications/{application}/session", handlerWithSchema(s.handleApplicationSession, nil, map[string]any{}, "applications"))
+ 		// Auth helpers
+ 		api.Get("/api/v1/auth/my-orgs", s.handleMyOrgsWithSchema())
+ 		api.Post("/api/v1/auth/switch-org", s.handleSwitchOrgWithSchema())
+diff --git a/server/rtdb/api/nats_auth.go b/server/rtdb/api/nats_auth.go
+--- a/server/rtdb/api/nats_auth.go
++++ b/server/rtdb/api/nats_auth.go
+@@ -23,11 +23,12 @@
+ 	}
+ 	ctx = context.WithValue(ctx, claimsContextKey, claims)
+ 	return nats.BrowserSession{
+-		Org:          claims.TenantID,
+-		UserID:       claims.UserID,
+-		ExpiresAt:    expires,
+-		ReadTree:     s.checkUIPermission(ctx, "nodes", "read"),
+-		ReadTags:     s.checkUIPermission(ctx, "tags", "read"),
+-		SendCommands: parseAPIEnvBool(os.Getenv("NATS_BROWSER_ALLOW_COMMANDS"), false) && s.checkUIPermission(ctx, "tags", "write"),
++		ApplicationSubjects: s.applicationSubjects(ctx, claims),
++		Org:                 claims.TenantID,
++		UserID:              claims.UserID,
++		ExpiresAt:           expires,
++		ReadTree:            s.checkUIPermission(ctx, "nodes", "read"),
++		ReadTags:            s.checkUIPermission(ctx, "tags", "read"),
++		SendCommands:        parseAPIEnvBool(os.Getenv("NATS_BROWSER_ALLOW_COMMANDS"), false) && s.checkUIPermission(ctx, "tags", "write"),
+ 	}, true
+ }
+diff --git a/ui/src/plugins/applications.ts b/ui/src/plugins/applications.ts
+new file mode 100644
+--- /dev/null
++++ b/ui/src/plugins/applications.ts
+@@ -0,0 +1,32 @@
++import { getAuthHeaders, getAuthToken, getCurrentUser } from '../auth';
++import { getMirrorStore } from '../store/store';
++import { registerPermissions } from '../permissions/registry';
++export interface ApplicationManifest { id: string; name: string; widgets: string[]; operations: string[]; resource: { id: string; description: string; permissions: Array<{name: string; description: string}> } }
++const manifests = new Map<string,ApplicationManifest>();
++const token = /^[A-Za-z0-9_-]{1,128}$/;
++export async function loadApplications(): Promise<void> {
++ manifests.clear();
++ const r=await fetch('/xact/api/v1/applications',{headers:getAuthHeaders(),cache:'no-store'});
++ if(!r.ok) throw new Error('Application registration unavailable');
++ const list: ApplicationManifest[]=await r.json();
++ for(const m of list) { manifests.set(m.id,m); registerPermissions(m.resource.id,m.resource.description,m.resource.permissions); }
++}
++export const applications = {
++ list(): ApplicationManifest[] { return Array.from(manifests.values()); },
++ async session(applicationId: string): Promise<any> {
++  if(!manifests.has(applicationId)) throw new Error('Application is not registered');
++  const r=await fetch(`/xact/api/v1/applications/${encodeURIComponent(applicationId)}/session`,{headers:getAuthHeaders(),cache:'no-store'});
++  if(!r.ok) throw new Error(r.status===401?'Session expired':'Application authorization unavailable');
++  return r.json();
++ },
++ async request(applicationId: string, operation: string, payload: unknown={}, options: {scope?: string; requestId?: string; revision?: number; timeoutMs?: number}={}): Promise<any> {
++  const m=manifests.get(applicationId), bearer=getAuthToken(), user=getCurrentUser();
++  const scope=options.scope||'default';
++  if(!m||!m.operations.includes(operation)||!bearer||!user||!token.test(user.tenant_id)||!token.test(scope)) throw new Error('Invalid application request or session');
++  const subject=`xact.app.v1.${user.tenant_id}.${applicationId}.${scope}.request.${operation}`;
++  const result=await getMirrorStore().request(subject,{version:1,request_id:options.requestId||crypto.randomUUID(),session:bearer,revision:options.revision,payload},Math.min(options.timeoutMs||10000,30000));
++  if(getAuthToken()!==bearer||getCurrentUser()?.tenant_id!==user.tenant_id) throw new Error('Session changed while request was in flight');
++  if(!result?.ok) throw new Error(result?.error?.message||'Application request failed');
++  return result;
++ }
++};
+diff --git a/ui/src/plugins/loader.ts b/ui/src/plugins/loader.ts
+--- a/ui/src/plugins/loader.ts
++++ b/ui/src/plugins/loader.ts
+@@ -13,6 +13,7 @@
+ import { registerWidgetType, type WidgetTypeMeta } from '../dashboards/widgets/widget-registry';
+ import { themeManager, type ThemeDefinition, type WidgetDecorationDefinition } from '../themes/theme-manager';
+ import { getAuthHeaders } from '../auth';
++import { applications, loadApplications } from './applications';
+ 
+ const BASE_URL = '/xact';
+ 
+@@ -61,6 +62,7 @@
+  * Plugin scripts (plain JS) access this after the loader has initialised it.
+  */
+ export interface XACTBridge {
++  applications: typeof applications;
+   /**
+    * Register a widget with XACT.
+    * Calls customElements.define() and adds the widget to the 'Custom' category
+@@ -150,6 +152,7 @@
+ 
+ function setupBridge(): void {
+   window.XACT = {
++    applications,
+     registerWidget(meta, klass) {
+       if (!customElements.get(meta.type)) {
+         customElements.define(meta.type, klass);
+@@ -236,6 +239,7 @@
+  */
+ export async function initPlugins(): Promise<void> {
+   setupBridge();
++  await loadApplications().catch(err => console.error("Application registration unavailable", err));
+ 
+   const [widgetPlugins, mapLayerPluginList, themePlugins] = await Promise.all([
+     fetchPluginList('/api/v1/plugins/widgets'),

@@ -69,10 +69,20 @@ func main() {
 	endpoint := flag.String("url", "http://localhost:8091", "driver base URL")
 	kind := flag.String("kind", "public_bus", "fleet, public_bus, or minibus")
 	count := flag.Int("count", 20, "number of vehicles")
+	archive := flag.String("gtfs", "", "GTFS ZIP for standalone public-bus NATS simulation")
+	delay := flag.Duration("delay", 2*time.Minute, "simulated delay against the schedule")
 	flag.Parse()
 	if !fleet.ValidKind(fleet.Kind(*kind)) || *count < 1 || *count > 1000 {
 		log.Fatal("invalid kind or count")
 	}
+	if *kind == "public_bus" {
+		if *archive == "" {
+			log.Fatal("public bus simulation requires -gtfs <archive.zip> and scoped NATS credentials")
+		}
+		runPublicBus(*archive, *count, *delay)
+		return
+	}
+
 	token := os.Getenv("FLEET_INGEST_TOKEN")
 	if token == "" {
 		log.Fatal("FLEET_INGEST_TOKEN is required")

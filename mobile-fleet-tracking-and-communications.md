@@ -24,4 +24,52 @@ A standalone Go simulator sends realistic-looking location and speed reports for
 
 ## Later work
 
-Production mobile reporter apps, route adherence, arrival estimates, emergency alarms, pickup requests, delivery schedules, and passenger communication can be specified separately. They are not part of this POC.
+Production mobile reporter apps, route adherence, emergency alarms, pickup requests, delivery schedules, and passenger communication can be specified separately. They are not part of this POC.
+
+## Public Bus system
+
+Flesh out the public bus driver module to manage the functions of the public bus fleet module.
+
+In order to test with a realistic development system use the live data from Vancouver's Translink system
+https://www.translink.ca/about-us/doing-business-with-translink/app-developer-resources/gtfs
+
+This will mean replacing the bus simulator with a driver to read Translink data. The API key is in the .env file.
+
+### Configuration widget
+
+This is an XACT plugin widget.
+
+Can import GTFS files. Read in the subset of data required by this project.
+See corresponding data in GTFS format. https://gtfs.org/documentation/overview/
+
+At a minimum
+ - Captures Bus Stops
+ - Captures Bus Routes
+ - Captures Schedule
+
+ Each class of capture should be a new tab in the widget.
+
+ - Similar to XACT, either embedded SQLite or Postgresql can be used to store configuration data. An environment variable selects the connection string. The Postgresql server can be shared with XACT, but use a different database. 
+
+ - Create a .md document showing the data base schema.
+
+ - The communication between the config widget and the driver should preferably be via NATS messages, but consideration can be given to a REST API provided cross origin access and other security issues can be cleanly solved. 
+
+### Bus stops
+
+These are XACT devices shown on the map. The driver must build the stops according to the configuration. Each stop has tags that are shown in a HTML widget linked to an icon on the map, either by hover or zooming in. The tags are
+
+route1
+  |------- name
+  |------- next bus arrival time minutes
+  |------- 2nd bus arrival time minutes
+  |------- 3rd bus arrival time minutes
+route2 
+  |------
+  |------
+
+More than one route only if the stop is shared by multiple routes
+
+### Processing
+
+Calculates and updates the bus arrival time tags for each bus stop. Investigate and describe the best way to do this, e.g. bus speed/distance calculations, historic travel time from last stop (adjusted for time of day, day of week), schedule etc

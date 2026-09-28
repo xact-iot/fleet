@@ -128,3 +128,33 @@ func (p *Publisher) Publish(ctx context.Context, v fleet.Vehicle) error {
 	}
 	return nil
 }
+
+// PublishDevice sends an application-owned device snapshot through native XACT ingest.
+func (p *Publisher) PublishDevice(ctx context.Context, deviceType, id string, groups map[string]map[string]any) error {
+	if !subjectToken.MatchString(deviceType) || !subjectToken.MatchString(id) || len(id) > 64 {
+		return errors.New("invalid XACT device identity")
+	}
+	subject := ingestPrefix + p.tenant
+	if p.zone != "" {
+		subject += ".zone." + p.zone
+	}
+	subject += "." + deviceType + "." + id
+	raw, err := json.Marshal(ingestEvent{Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: id, TagData: tagData{Groups: groups, TSUnixMilli: time.Now().UnixMilli()}})
+	if err != nil {
+		return err
+	}
+	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	reply, err := p.conn.RequestWithContext(c, subject, raw)
+	if err != nil {
+		return err
+	}
+	var result ingestReply
+	if err = json.Unmarshal(reply.Data, &result); err != nil {
+		return err
+	}
+	if result.Status != "accepted" {
+		return fmt.Errorf("XACT ingest rejected: %s", result.Error)
+	}
+	return nil
+}
