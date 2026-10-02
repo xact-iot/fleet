@@ -131,7 +131,7 @@ func (p *Publisher) Publish(ctx context.Context, v fleet.Vehicle) error {
 
 // PublishDevice sends an application-owned device snapshot through native XACT ingest.
 func (p *Publisher) PublishDevice(ctx context.Context, deviceType, id string, groups map[string]map[string]any) error {
-	if !subjectToken.MatchString(deviceType) || !subjectToken.MatchString(id) || len(id) > 64 {
+	if !validDeviceTypePath(deviceType) || !subjectToken.MatchString(id) || len(id) > 64 {
 		return errors.New("invalid XACT device identity")
 	}
 	subject := ingestPrefix + p.tenant
@@ -157,4 +157,15 @@ func (p *Publisher) PublishDevice(ctx context.Context, deviceType, id string, gr
 		return fmt.Errorf("XACT ingest rejected: %s", result.Error)
 	}
 	return nil
+}
+
+// Device type containers may be nested in RTDB; each component must still be
+// a literal NATS token, never a wildcard or an empty path component.
+func validDeviceTypePath(path string) bool {
+	for _, token := range strings.Split(path, ".") {
+		if !subjectToken.MatchString(token) {
+			return false
+		}
+	}
+	return true
 }

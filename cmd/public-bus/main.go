@@ -22,8 +22,11 @@ func main() {
 	importFile := flag.String("import", "", "stage a local GTFS ZIP and exit")
 	routes := flag.String("routes", "", "comma-separated route IDs for CLI import")
 	flag.Parse()
+	startupStarted := time.Now()
+	log.Printf("public bus startup: starting application")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	log.Printf("public bus startup: opening database and loading configuration")
 	store, e := busconfig.Open(ctx, businput.Env("PUBLIC_BUS_DATABASE_URL", "sqlite:./data/public-bus.db"))
 	if e != nil {
 		log.Fatal(e)
@@ -64,6 +67,7 @@ func main() {
 		log.Printf("Staged dataset %s: %d routes, %d stops, %d trips; activate in the XACT configuration widget", summary.ID, summary.Routes, summary.Stops, summary.Trips)
 		return
 	}
+	log.Printf("public bus startup: configuration loaded; connecting to XACT")
 	nc, e := businput.ConnectFromEnv("public-bus-application")
 	if e != nil {
 		log.Fatal(e)
@@ -76,12 +80,14 @@ func main() {
 	}
 	app.Publisher = pub
 	app.Authorizer = publicbus.XACTAuthorizer{URL: businput.Env("XACT_API_URL", "http://127.0.0.1:8080/xact")}
+	log.Printf("public bus startup: recovering recent bus observations")
 	if e = app.Recover(ctx); e != nil {
 		log.Fatal(e)
 	}
 	if e = app.Connect(nc); e != nil {
 		log.Fatal(e)
 	}
+	log.Printf("public bus startup: initialization complete in %s; starting synchronization", time.Since(startupStarted).Round(time.Millisecond))
 	go app.Run(ctx)
 	server := &http.Server{Addr: businput.Env("FLEET_LISTEN_ADDR", "127.0.0.1:8091"), Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second}
 	go func() {

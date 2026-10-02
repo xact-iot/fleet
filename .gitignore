@@ -5,3 +5,4 @@
 *.key
 build/
 dist/
+data/

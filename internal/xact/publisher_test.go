@@ -69,3 +69,39 @@ func TestRejectsNATSReplyAndUnsafeSubject(t *testing.T) {
 		t.Fatal("unsafe tenant accepted")
 	}
 }
+
+func TestPublishNestedDeviceContainers(t *testing.T) {
+	for _, zone := range []string{"", "roseau"} {
+		conn := &fakeRequester{reply: `{"status":"accepted"}`}
+		p, err := NewPublisher(conn, "default", zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.PublishDevice(context.Background(), "PUBLIC_BUS.PUBLIC_BUS_STOP", "Davie_St_50001", nil); err != nil {
+			t.Fatal(err)
+		}
+		prefix := "xact.internal.ingest_request.default."
+		if zone != "" {
+			prefix += "zone." + zone + "."
+		}
+		if conn.subject != prefix+"PUBLIC_BUS.PUBLIC_BUS_STOP.Davie_St_50001" {
+			t.Fatalf("wrong nested subject: %s", conn.subject)
+		}
+		var event ingestEvent
+		if err := json.Unmarshal(conn.data, &event); err != nil || event.DeviceType != "PUBLIC_BUS.PUBLIC_BUS_STOP" {
+			t.Fatalf("wrong nested event: %+v, %v", event, err)
+		}
+		if err := p.PublishDevice(context.Background(), "PUBLIC_BUS.BUSES", "vehicle_one", nil); err != nil {
+			t.Fatal(err)
+		}
+		if conn.subject != prefix+"PUBLIC_BUS.BUSES.vehicle_one" {
+			t.Fatalf("wrong bus subject: %s", conn.subject)
+		}
+
+		for _, path := range []string{"PUBLIC_BUS.*", "PUBLIC_BUS.>", "PUBLIC_BUS..STOP", ".STOP", "STOP."} {
+			if err := p.PublishDevice(context.Background(), path, "stop", nil); err == nil {
+				t.Fatalf("unsafe path accepted: %s", path)
+			}
+		}
+	}
+}

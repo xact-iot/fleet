@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"fleet-tracking/internal/arrivals"
 	"fleet-tracking/internal/busconfig"
 	"fleet-tracking/internal/businput"
+	"fleet-tracking/internal/gtfs"
 )
 
 func testApp(t *testing.T, env string) *App {
@@ -90,5 +92,23 @@ func TestMobileReporterAndAssignmentChecks(t *testing.T) {
 	}
 	if code := call(secret, "bus1", "a1"); code != 503 {
 		t.Fatalf("valid reporter should reach transport: %d", code)
+	}
+}
+
+func TestScheduleListPaginatesLargeResults(t *testing.T) {
+	app := testApp(t, "demo")
+	a, b, c := 8*3600, 8*3600+300, 8*3600+600
+	d := &gtfs.Dataset{ID: "test", Stops: map[string]gtfs.Stop{"s1": {ID: "s1", Name: "First"}, "s2": {ID: "s2", Name: "Second"}, "s3": {ID: "s3", Name: "Third"}}, Trips: map[string]*gtfs.Trip{"trip": {ID: "trip", RouteID: "r", ServiceID: "daily", Headsign: "Terminal", Stops: []gtfs.StopTime{{StopID: "s1", Sequence: 1, Arrival: &a}, {StopID: "s2", Sequence: 2, Arrival: &b}, {StopID: "s3", Sequence: 3, Arrival: &c}}}}}
+	app.mu.Lock()
+	app.engine = arrivals.New(d)
+	app.mu.Unlock()
+	data, err := app.read(context.Background(), "list_schedule", json.RawMessage(`{"offset":1,"limit":1}`), busconfig.State{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := data.(map[string]any)
+	rows := page["rows"].([]any)
+	if page["total"] != 3 || len(rows) != 1 || rows[0].(map[string]any)["stop_id"] != "s2" {
+		t.Fatalf("wrong page: %#v", page)
 	}
 }

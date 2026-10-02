@@ -36,7 +36,12 @@ type App struct {
 	reporters                             map[string]Reporter
 	assignments                           map[string]Assignment
 	routeOverrides, stopOverrides         map[string]Override
+	manualStops                           map[string]ManualStop
+	manualRoutes                          map[string]ManualRoute
+	manualSchedules                       map[string]ManualSchedule
 	slots                                 []busconfig.Slot
+	routesForMap                          []snapshot
+	stopAgencies                          map[string]string
 	assemblies                            map[string]*assembly
 	streamTimes                           map[string]time.Time
 	lastSeen                              map[string]time.Time
@@ -45,6 +50,7 @@ type App struct {
 	worker                                sync.WaitGroup
 	importMu                              sync.Mutex
 	publishMu                             sync.Mutex
+	syncNeeded                            chan struct{}
 }
 type assembly struct {
 	At      time.Time
@@ -62,7 +68,7 @@ func New(ctx context.Context, store *busconfig.Store, tenant, scope, env string)
 		return nil, e
 	}
 	c, cancel := context.WithCancel(ctx)
-	a := &App{Store: store, Tenant: tenant, Scope: scope, Environment: env, assemblies: map[string]*assembly{}, streamTimes: map[string]time.Time{}, lastSeen: map[string]time.Time{}, ctx: c, cancel: cancel}
+	a := &App{Store: store, Tenant: tenant, Scope: scope, Environment: env, assemblies: map[string]*assembly{}, streamTimes: map[string]time.Time{}, lastSeen: map[string]time.Time{}, syncNeeded: make(chan struct{}, 1), ctx: c, cancel: cancel}
 	if e := a.Reload(ctx); e != nil {
 		cancel()
 		return nil, e
@@ -166,12 +172,26 @@ func (a *App) Reload(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	manualStops, manualRoutes, manualSchedules, e := loadManualRecords(ctx, a.Store)
+	if e != nil {
+		return e
+	}
+	d = applyManualDataset(d, manualStops, manualRoutes, manualSchedules)
 	var slots []busconfig.Slot
+	var mapRoutes []snapshot
+	var agencies map[string]string
 	if d != nil {
-		slots, e = a.Store.ReconcileSlots(ctx, d, func(stop, route string) bool { return enabled(routes, stops, stop, route) })
+		slots, e = a.Store.ReconcileSlots(ctx, d, func(stop, route string) bool {
+			return enabled(routes, stops, stop, route) && manualEnabled(manualStops, manualRoutes, stop, route)
+		})
 		if e != nil {
 			return e
 		}
+		mapRoutes = routeSnapshots(d, routes, manualRoutes)
+		if e = a.padRouteCoordinates(ctx, mapRoutes); e != nil {
+			return e
+		}
+		agencies = stopAgencyNames(d)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -189,7 +209,16 @@ func (a *App) Reload(ctx context.Context) error {
 	a.assignments = assignments
 	a.routeOverrides = routes
 	a.stopOverrides = stops
+	a.manualStops = manualStops
+	a.manualRoutes = manualRoutes
+	a.manualSchedules = manualSchedules
 	a.slots = slots
+	a.routesForMap = mapRoutes
+	a.stopAgencies = agencies
+	select {
+	case a.syncNeeded <- struct{}{}:
+	default:
+	}
 	return nil
 }
 func enabled(routes, stops map[string]Override, stop, route string) bool {
@@ -309,6 +338,12 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 	if e != nil {
 		return fail(e)
 	}
+	if !duplicate {
+		select {
+		case a.syncNeeded <- struct{}{}:
+		default:
+		}
+	}
 	for _, v := range b.Events {
 		status := "accepted"
 		if duplicate {
@@ -427,14 +462,28 @@ func (a *App) Run(ctx context.Context) {
 	defer ticker.Stop()
 	clean := time.NewTicker(time.Hour)
 	defer clean.Stop()
+	lastPublish := time.Now()
+	if err := a.publish(ctx, lastPublish, true); err != nil {
+		log.Printf("XACT synchronization: %v", err)
+	}
+	lastMinute := lastPublish.Unix() / 60
+	dirty := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if err := a.Publish(ctx, time.Now()); err != nil {
+		case <-a.syncNeeded:
+			dirty = true
+		case now := <-ticker.C:
+			minute := now.Unix() / 60
+			if !dirty && minute == lastMinute {
+				continue
+			}
+			if err := a.Publish(ctx, now); err != nil {
 				log.Printf("XACT synchronization: %v", err)
 			}
+			lastMinute = minute
+			dirty = false
 		case now := <-clean.C:
 			if err := a.Store.Cleanup(ctx, now); err != nil {
 				log.Printf("retention cleanup: %v", err)

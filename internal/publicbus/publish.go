@@ -1,8 +1,10 @@
 package publicbus
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,6 +14,12 @@ import (
 	"time"
 
 	"fleet-tracking/internal/businput"
+)
+
+const (
+	busDeviceType   = "PUBLIC_BUS.BUSES"
+	stopDeviceType  = "PUBLIC_BUS.PUBLIC_BUS_STOP"
+	routeDeviceType = "PUBLIC_BUS.PUBLIC_BUS_ROUTE"
 )
 
 func DeviceID(kind, external string) string {
@@ -33,13 +41,27 @@ func (a *App) Snapshots(now time.Time) []snapshot {
 		return nil
 	}
 	d := e.Dataset
-	boards := e.Boards(now, func(s, r string) bool { return enabled(a.routeOverrides, a.stopOverrides, s, r) })
+	zone, zoneError := d.Timezone()
+	if zoneError != nil {
+		zone = time.UTC
+	}
+	boards := e.Boards(now, func(s, r string) bool {
+		return enabled(a.routeOverrides, a.stopOverrides, s, r) && manualEnabled(a.manualStops, a.manualRoutes, s, r)
+	})
 	byStop := map[string][]int{}
 	for i, v := range a.slots {
 		byStop[v.StopID] = append(byStop[v.StopID], i)
 	}
-	out := []snapshot{}
+	for id, record := range a.manualStops {
+		if !record.Deleted && record.Enabled && byStop[id] == nil {
+			byStop[id] = []int{}
+		}
+	}
+	out := append([]snapshot{}, a.routesForMap...)
 	for stop, indices := range byStop {
+		if record, ok := a.manualStops[stop]; ok && record.Deleted {
+			continue
+		}
 		st, exists := d.Stops[stop]
 		if !exists {
 			// Retire the old device below using its last known coordinates.
@@ -49,7 +71,12 @@ func (a *App) Snapshots(now time.Time) []snapshot {
 		if o := a.stopOverrides[stop]; o.Name != "" {
 			name = o.Name
 		}
-		groups := map[string]map[string]any{"meta": {"lat": st.Lat, "lon": st.Lon, "name": name, "stop_id": stop, "stop_code": st.Code, "online": true}, "status": {"active": false, "message": "No arrivals in the next 2 hours"}}
+		agency := a.stopAgencies[stop]
+		label := name
+		if agency != "" {
+			label = agency + " · " + name
+		}
+		groups := map[string]map[string]any{"meta": {"lat": st.Lat, "lon": st.Lon, "name": label, "agency_name": agency, "stop_id": stop, "stop_code": st.Code, "online": true}, "status": {"active": false, "message": "No arrivals in the next 2 hours"}}
 		var fragment strings.Builder
 		fmt.Fprintf(&fragment, `<section style="font:inherit;color:inherit;padding:8px"><strong>%s</strong><table style="width:100%%;border-collapse:collapse"><tbody>`, html.EscapeString(name))
 		active := []int{}
@@ -61,6 +88,9 @@ func (a *App) Snapshots(now time.Time) []snapshot {
 			routeName := route.Name()
 			if o := a.routeOverrides[slot.RouteID]; o.Name != "" {
 				routeName = o.Name
+			}
+			if agency := d.Agencies[route.AgencyID].Name; agency != "" {
+				routeName = agency + " · " + routeName
 			}
 			g := map[string]any{"route_id": slot.RouteID, "name": routeName, "active": slot.Active}
 			arr := boards[stop][slot.RouteID]
@@ -77,16 +107,16 @@ func (a *App) Snapshots(now time.Time) []snapshot {
 				g[prefix+"destination"] = ""
 				if slot.Active && len(arr) >= n {
 					v := arr[n-1]
+					// The timestamp remains exact. The published countdown is a
+					// five-minute approximation to avoid rewriting thousands of
+					// stops every minute while maps are open.
 					g[prefix+"minutes"] = v.Minutes
 					g[prefix+"valid"] = true
 					g[prefix+"at"] = v.At.UnixMilli()
 					g[prefix+"source"] = v.Source
 					g[prefix+"destination"] = v.Destination
 					real = real || v.Source != "scheduled"
-					when := fmt.Sprintf("%d min", v.Minutes)
-					if v.Minutes == 0 {
-						when = "Due"
-					}
+					when := v.At.In(zone).Format("15:04")
 					fmt.Fprintf(&fragment, `<div>%s <small>%s · %s</small></div>`, when, html.EscapeString(v.Destination), html.EscapeString(v.Source))
 				}
 			}
@@ -113,11 +143,12 @@ func (a *App) Snapshots(now time.Time) []snapshot {
 		}
 		fragment.WriteString("</section>")
 		groups["status"]["active"] = len(active) > 0
+		groups["status"]["eta_precision_minutes"] = 5
 		groups["status"]["active_route_slots"] = joinInts(active)
 		groups["status"]["realtime_available"] = real
 		groups["status"]["stale"] = !real
 		groups["display"] = map[string]any{"arrivals_html": fragment.String()}
-		out = append(out, snapshot{"PUBLIC_BUS_STOP", DeviceID("stop", stop), groups})
+		out = append(out, snapshot{stopDeviceType, stopDeviceID(st), groups})
 	}
 	for key, v := range e.Vehicles {
 		p := v.Position
@@ -133,10 +164,11 @@ func (a *App) Snapshots(now time.Time) []snapshot {
 		if p.Speed != nil {
 			groups["status"]["speed_kph"] = *p.Speed * 3.6
 		}
-		out = append(out, snapshot{"PUBLIC_BUS", DeviceID("vehicle", key), groups})
+		out = append(out, snapshot{busDeviceType, DeviceID("vehicle", key), groups})
 	}
 	return out
 }
+
 func joinInts(v []int) string {
 	s := make([]string, len(v))
 	for i, n := range v {
@@ -144,12 +176,82 @@ func joinInts(v []int) string {
 	}
 	return strings.Join(s, ",")
 }
+
+// changedSnapshotGroups sends only changed tags after a previously acknowledged
+// snapshot. XACT ingest accepts partial groups and preserves the other tags.
+func changedSnapshotGroups(previous snapshot, next snapshot) map[string]map[string]any {
+	changed := map[string]map[string]any{}
+	for group, tags := range next.Groups {
+		for name, value := range tags {
+			old, exists := previous.Groups[group][name]
+			oldJSON, _ := json.Marshal(old)
+			nextJSON, _ := json.Marshal(value)
+			if exists && bytes.Equal(oldJSON, nextJSON) {
+				continue
+			}
+			if changed[group] == nil {
+				changed[group] = map[string]any{}
+			}
+			changed[group][name] = value
+		}
+	}
+	return changed
+}
+
+// Stagger full reconciliation so a large GTFS feed cannot republish every
+// device in the same cycle. Ordinary ETA changes use changed tags only.
+func snapshotRefreshAfter(v snapshot) int64 {
+	digest := sha256.Sum256([]byte(v.Type + "/" + v.ID))
+	jitter := int64(binary.BigEndian.Uint16(digest[:2])) * int64(6*time.Hour/time.Millisecond) / 65536
+	return int64((6*time.Hour)/time.Millisecond) + jitter
+}
+
+// Keep countdown values until this stop's five-minute refresh slot. Exact
+// arrival timestamps, validity and realtime changes still publish immediately.
+func holdStopCountdowns(previous snapshot, next *snapshot, now time.Time) {
+	if next.Type != stopDeviceType || next.Groups["meta"]["online"] == false {
+		return
+	}
+	digest := sha256.Sum256([]byte(next.ID))
+	if now.Unix()/60%5 == int64(digest[0]%5) {
+		return
+	}
+	for group, tags := range next.Groups {
+		if !strings.HasPrefix(group, "route") {
+			continue
+		}
+		old := previous.Groups[group]
+		for n := 1; n <= 3; n++ {
+			prefix := fmt.Sprintf("arrival%d_", n)
+			minutes := prefix + "minutes"
+			priorMinutes, exists := old[minutes]
+			if !exists {
+				continue
+			}
+			priorAt, _ := json.Marshal(old[prefix+"at"])
+			nextAt, _ := json.Marshal(tags[prefix+"at"])
+			if bytes.Equal(priorAt, nextAt) && old[prefix+"valid"] == tags[prefix+"valid"] {
+				tags[minutes] = priorMinutes
+			}
+		}
+	}
+}
+
 func (a *App) Publish(ctx context.Context, now time.Time) error {
+	return a.publish(ctx, now, false)
+}
+
+func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result error) {
 	if a.Publisher == nil {
 		return nil
 	}
 	a.publishMu.Lock()
 	defer a.publishMu.Unlock()
+	var progress *startupSyncLog
+	if startup {
+		progress = newStartupSyncLog()
+	}
+	defer func() { progress.finish(result) }()
 	snapshots := a.Snapshots(now)
 	present := map[string]bool{}
 	for _, v := range snapshots {
@@ -166,10 +268,22 @@ func (a *App) Publish(ctx context.Context, now time.Time) error {
 			rows.Close()
 			return e
 		}
+		// Legacy vehicle, route and stop paths must never reach ingest, even for
+		// retirement: ingest would recreate containers removed from XACT.
+		if typ == "PUBLIC_BUS" || typ == "PUBLIC_BUS_ROUTE" || typ == "PUBLIC_BUS_STOP" {
+			continue
+		}
 		if !present[typ+"/"+id] {
 			var v snapshot
 			if json.Unmarshal([]byte(raw), &v) == nil {
-				v.Groups["meta"]["online"] = false
+				if v.Type == routeDeviceType {
+					v.Groups["route"]["width"] = 0
+					v.Groups["meta"]["online"] = false
+					snapshots = append(snapshots, v)
+					continue
+				}
+				// A stop can be inactive while its data is still maintained by this app.
+				v.Groups["meta"]["online"] = v.Type == stopDeviceType
 				v.Groups["status"]["active"] = false
 				v.Groups["status"]["stale"] = true
 				v.Groups["display"] = map[string]any{"arrivals_html": "<p>Inactive</p>"}
@@ -191,21 +305,42 @@ func (a *App) Publish(ctx context.Context, now time.Time) error {
 	if e != nil {
 		return e
 	}
+	progress.count(snapshots)
 	var first error
 	for _, v := range snapshots {
+		progress.begin(v.Type)
+		var ack, previousHash, previousJSON string
+		var last int64
+		e = a.Store.DB.QueryRowContext(ctx, a.Store.Query(`SELECT ack_hash,desired_hash,desired_json,last_ack_at_ms FROM device_sync_state WHERE device_type=? AND device_id=?`), v.Type, v.ID).Scan(&ack, &previousHash, &previousJSON, &last)
+		var previous snapshot
+		previousOK := e == nil && json.Unmarshal([]byte(previousJSON), &previous) == nil
+		if previousOK && ack == previousHash {
+			holdStopCountdowns(previous, &v, now)
+		}
 		raw, _ := json.Marshal(v)
 		hash := businput.Hash(v)
-		var ack string
-		var last int64
-		e = a.Store.DB.QueryRowContext(ctx, a.Store.Query(`SELECT ack_hash,last_ack_at_ms FROM device_sync_state WHERE device_type=? AND device_id=?`), v.Type, v.ID).Scan(&ack, &last)
-		if e == nil && ack == hash && now.UnixMilli()-last < 600000 {
+		refresh := e != nil || now.UnixMilli()-last >= snapshotRefreshAfter(v)
+		if e == nil && ack == hash && !refresh && !(startup && v.Type == stopDeviceType) {
+			progress.record(v.Type, true, false)
 			continue
+		}
+		groups := v.Groups
+		if !refresh && ack == previousHash && previousOK {
+			groups = changedSnapshotGroups(previous, v)
+		}
+		if v.Type == stopDeviceType {
+			// Online means the app has updated the stop, regardless of arrivals.
+			// Include the heartbeat even when other unchanged metadata is omitted.
+			if groups["meta"] == nil {
+				groups["meta"] = map[string]any{}
+			}
+			groups["meta"]["online"] = true
 		}
 		if _, e = a.Store.Exec(ctx, `INSERT INTO device_sync_state(device_type,device_id,desired_json,desired_hash) VALUES(?,?,?,?) ON CONFLICT(device_type,device_id) DO UPDATE SET desired_json=excluded.desired_json,desired_hash=excluded.desired_hash`, v.Type, v.ID, string(raw), hash); e != nil {
 			return e
 		}
 		errText := ""
-		if e = a.Publisher.PublishDevice(ctx, v.Type, v.ID, v.Groups); e != nil {
+		if e = a.Publisher.PublishDevice(ctx, v.Type, v.ID, groups); e != nil {
 			errText = e.Error()
 			if first == nil {
 				first = e
@@ -214,6 +349,7 @@ func (a *App) Publish(ctx context.Context, now time.Time) error {
 		} else {
 			a.Store.Exec(ctx, `UPDATE device_sync_state SET ack_hash=?,last_ack_at_ms=?,last_error='' WHERE device_type=? AND device_id=?`, hash, now.UnixMilli(), v.Type, v.ID)
 		}
+		progress.record(v.Type, false, e != nil)
 	}
 	return first
 }

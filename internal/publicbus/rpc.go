@@ -71,7 +71,7 @@ func (a *App) Handle(ctx context.Context, op string, req Request, replySubject s
 	write := false
 	switch op {
 	case "get_status", "list_stops", "list_routes", "list_schedule", "list_archives":
-	case "import_start", "activate", "rollback", "set_override", "set_source", "set_assignment":
+	case "import_start", "activate", "rollback", "set_override", "set_source", "set_assignment", "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":
 		write = true
 	default:
 		return fail("invalid", errors.New("unknown operation"))
@@ -177,6 +177,9 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 	d := a.engine.Dataset
 	routeOverrides := a.routeOverrides
 	stopOverrides := a.stopOverrides
+	manualStops := a.manualStops
+	manualRoutes := a.manualRoutes
+	manualSchedules := a.manualSchedules
 	a.mu.Unlock()
 	if f.DatasetID != "" && (d == nil || d.ID != f.DatasetID) {
 		var e error
@@ -184,6 +187,7 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 		if e != nil {
 			return nil, e
 		}
+		manualStops, manualRoutes, manualSchedules = nil, nil, nil
 	}
 	if d == nil {
 		return map[string]any{"rows": []any{}, "total": 0}, nil
@@ -202,16 +206,28 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 	case "list_routes":
 		for _, id := range gtfs.SortedKeys(d.Routes) {
 			r := d.Routes[id]
+			if manual, ok := manualRoutes[id]; ok && manual.Deleted {
+				continue
+			}
 			if !matches(r.ID + " " + r.Name()) {
 				continue
 			}
 			override, exists := routeOverrides[id]
-			on := !exists || override.Enabled
+			on := (!exists || override.Enabled) && manualEnabled(nil, manualRoutes, "", id)
 			add(func() any {
-				return map[string]any{"id": r.ID, "name": r.Name(), "short_name": r.ShortName, "long_name": r.LongName, "type": r.Type, "enabled": on, "display_name": override.Name}
+				path := pathPairs(routeGeometry(d, id))
+				origin := "gtfs"
+				short := r.ShortName
+				if manual, ok := manualRoutes[id]; ok {
+					path = manual.Path
+					origin = "manual"
+					short = manual.ShortName
+				}
+				return map[string]any{"id": r.ID, "name": r.Name(), "agency_name": d.Agencies[r.AgencyID].Name, "short_name": short, "long_name": r.LongName, "device_id": routeDeviceID(d, r), "type": r.Type, "path": path, "origin": origin, "enabled": on, "display_name": override.Name}
 			})
 		}
 	case "list_stops":
+		agencies := stopAgencyNames(d)
 		membership := map[string]map[string]bool{}
 		for _, t := range d.Trips {
 			for _, st := range t.Stops {
@@ -223,6 +239,9 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 		}
 		for _, id := range gtfs.SortedKeys(d.Stops) {
 			s := d.Stops[id]
+			if manual, ok := manualStops[id]; ok && manual.Deleted {
+				continue
+			}
 			if !matches(s.ID+" "+s.Code+" "+s.Name) || s.LocationType != 0 {
 				continue
 			}
@@ -231,7 +250,11 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 			}
 			o, exists := stopOverrides[id]
 			add(func() any {
-				return map[string]any{"id": s.ID, "code": s.Code, "name": s.Name, "lat": s.Lat, "lon": s.Lon, "routes": gtfs.SortedKeys(membership[id]), "enabled": !exists || o.Enabled, "display_name": o.Name, "device_id": DeviceID("stop", id)}
+				origin := "gtfs"
+				if _, ok := manualStops[id]; ok {
+					origin = "manual"
+				}
+				return map[string]any{"id": s.ID, "code": s.Code, "name": s.Name, "agency_name": agencies[id], "lat": s.Lat, "lon": s.Lon, "routes": gtfs.SortedKeys(membership[id]), "enabled": (!exists || o.Enabled) && manualEnabled(manualStops, nil, id, ""), "display_name": o.Name, "device_id": stopDeviceID(s), "origin": origin}
 			})
 		}
 	case "list_schedule":
@@ -240,7 +263,17 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 				return nil, errors.New("invalid service date")
 			}
 		}
+		for _, id := range gtfs.SortedKeys(manualSchedules) {
+			v := manualSchedules[id]
+			if v.Deleted || f.RouteID != "" && v.RouteID != f.RouteID || f.StopID != "" && v.StopID != f.StopID || f.Date != "" && v.ServiceDate != f.Date || !matches(v.TripID+" "+v.Headsign+" "+v.StopID) {
+				continue
+			}
+			add(func() any { return manualScheduleMap(v, d.Stops[v.StopID]) })
+		}
 		for _, id := range gtfs.SortedKeys(d.Trips) {
+			if strings.HasPrefix(id, "manual:") {
+				continue
+			}
 			t := d.Trips[id]
 			if f.RouteID != "" && t.RouteID != f.RouteID {
 				continue
@@ -256,7 +289,7 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 					continue
 				}
 				add(func() any {
-					return map[string]any{"trip_id": id, "route_id": t.RouteID, "service_id": t.ServiceID, "headsign": t.Headsign, "stop_id": st.StopID, "stop_name": d.Stops[st.StopID].Name, "sequence": st.Sequence, "arrival": gtfs.FormatTime(st.Arrival), "departure": gtfs.FormatTime(st.Departure), "pickup": st.Pickup}
+					return map[string]any{"id": fmt.Sprintf("gtfs:%s:%d:%s", id, st.Sequence, st.StopID), "origin": "gtfs", "trip_id": id, "route_id": t.RouteID, "service_id": t.ServiceID, "headsign": t.Headsign, "stop_id": st.StopID, "stop_name": d.Stops[st.StopID].Name, "sequence": st.Sequence, "arrival": gtfs.FormatTime(st.Arrival), "departure": gtfs.FormatTime(st.Departure), "pickup": st.Pickup}
 				})
 			}
 		}
@@ -287,6 +320,14 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 	}
 	var src Source
 	var assignment Assignment
+	var manual manualWrite
+	if strings.HasPrefix(op, "create_") || strings.HasPrefix(op, "update_") || strings.HasPrefix(op, "delete_") {
+		var e error
+		manual, e = a.prepareManualWrite(op, req.Payload)
+		if e != nil {
+			return nil, e
+		}
+	}
 	switch op {
 	case "import_start":
 		if e := json.Unmarshal(req.Payload, &importReq); e != nil {
@@ -388,6 +429,8 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 			return src, a.Store.SetValue(ctx, tx, "source", src.ID, src)
 		case "set_assignment":
 			return assignment, a.Store.SetValue(ctx, tx, "assignment", assignment.ID, assignment)
+		case "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":
+			return manual.value, a.Store.SetValue(ctx, tx, manual.kind, manual.id, manual.value)
 		}
 		return nil, errors.New("unsupported mutation")
 	})
