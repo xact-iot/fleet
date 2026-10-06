@@ -19,6 +19,7 @@ func (acceptingPublisher) PublishDevice(context.Context, string, string, map[str
 
 type recordingPublisher struct {
 	devices []string
+	deleted []string
 }
 
 func (p *recordingPublisher) PublishDevice(_ context.Context, typ, id string, _ map[string]map[string]any) error {
@@ -182,4 +183,10 @@ func TestRoutesAndStopsBuildFromActiveDatasetAndReloadOverrides(t *testing.T) {
 	if retired.Groups["route"]["width"] != float64(0) || len(retired.Groups["route"]["coordinates"].([]any)) != 6 {
 		t.Fatalf("route was not hidden with its geometry retained: %#v", retired.Groups["route"])
 	}
+}
+
+func (acceptingPublisher) DeleteDevice(context.Context, string, string) error { return nil }
+func (p *recordingPublisher) DeleteDevice(_ context.Context, typ, id string) error {
+	p.deleted = append(p.deleted, typ+"/"+id)
+	return nil
 }

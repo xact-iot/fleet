@@ -67,3 +67,5 @@ func TestInactiveStopRemainsOnlineAndStartupRefreshesHeartbeat(t *testing.T) {
 		t.Fatalf("startup should send only the stop heartbeat: %#v", publisher.groups)
 	}
 }
+
+func (p *stopHeartbeatPublisher) DeleteDevice(context.Context, string, string) error { return nil }

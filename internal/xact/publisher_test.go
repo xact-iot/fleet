@@ -105,3 +105,29 @@ func TestPublishNestedDeviceContainers(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteUsesSeparateAuthorizedSubject(t *testing.T) {
+	conn := &fakeRequester{reply: `{"status":"accepted"}`}
+	p, err := NewPublisher(conn, "default", "north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.DeleteDevice(context.Background(), "PUBLIC_BUS.BUSES", "bus_session"); err != nil {
+		t.Fatal(err)
+	}
+	if conn.subject != "xact.internal.delete_request.default.zone.north.PUBLIC_BUS.BUSES.bus_session" {
+		t.Fatal(conn.subject)
+	}
+	var evt ingestEvent
+	json.Unmarshal(conn.data, &evt)
+	if evt.Operation != "delete" {
+		t.Fatal("missing delete operation")
+	}
+	conn.reply = `{"status":"error","error":"failed"}`
+	if err = p.DeleteDevice(context.Background(), "PUBLIC_BUS.BUSES", "bus_session"); err == nil {
+		t.Fatal("delete failure ignored")
+	}
+	if err = p.DeleteDevice(context.Background(), "PUBLIC_BUS.BUSES", "*"); err == nil {
+		t.Fatal("unsafe identity accepted")
+	}
+}

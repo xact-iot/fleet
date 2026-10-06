@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 
 type Publisher interface {
 	PublishDevice(context.Context, string, string, map[string]map[string]any) error
+	DeleteDevice(context.Context, string, string) error
 }
 type App struct {
 	Store                                 *busconfig.Store
@@ -51,11 +53,14 @@ type App struct {
 	importMu                              sync.Mutex
 	publishMu                             sync.Mutex
 	syncNeeded                            chan struct{}
+	savedCompletions                      map[string]bool
+	recordedOutcomes                      map[string]string
 }
 type assembly struct {
 	At      time.Time
 	Meta    businput.Snapshot
 	Parts   map[int]businput.Batch
+	Fresh   map[string]bool
 	Bytes   int
 	Created time.Time
 }
@@ -68,7 +73,7 @@ func New(ctx context.Context, store *busconfig.Store, tenant, scope, env string)
 		return nil, e
 	}
 	c, cancel := context.WithCancel(ctx)
-	a := &App{Store: store, Tenant: tenant, Scope: scope, Environment: env, assemblies: map[string]*assembly{}, streamTimes: map[string]time.Time{}, lastSeen: map[string]time.Time{}, syncNeeded: make(chan struct{}, 1), ctx: c, cancel: cancel}
+	a := &App{Store: store, Tenant: tenant, Scope: scope, Environment: env, assemblies: map[string]*assembly{}, streamTimes: map[string]time.Time{}, lastSeen: map[string]time.Time{}, syncNeeded: make(chan struct{}, 1), savedCompletions: map[string]bool{}, recordedOutcomes: map[string]string{}, ctx: c, cancel: cancel}
 	if e := a.Reload(ctx); e != nil {
 		cancel()
 		return nil, e
@@ -193,16 +198,54 @@ func (a *App) Reload(ctx context.Context) error {
 		}
 		agencies = stopAgencyNames(d)
 	}
+	completions, err := decodeValues[completion](ctx, a.Store, "trip_completion")
+	if err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	old := a.engine
+	if old != nil {
+		if err := a.advanceLocked(ctx, time.Now()); err != nil {
+			return err
+		}
+	}
 	a.engine = arrivals.New(d)
 	a.engine.ProviderPredictions = a.ProviderPredictions
+	for _, src := range sources {
+		a.engine.SourceMaxAges[src.ID] = time.Duration(src.MaxAgeSeconds) * time.Second
+	}
+	for id, c := range completions {
+		a.savedCompletions[id] = true
+		if d != nil && c.Dataset == d.ID {
+			a.engine.Completed[c.Trip.Key()] = true
+		}
+	}
+	if old != nil {
+		a.engine.Policy = old.Policy
+		a.engine.Counts = old.Counts
+	}
 	if old != nil && old.Dataset != nil && d != nil && old.Dataset.ID == d.ID {
 		a.engine.Vehicles = old.Vehicles
 		a.engine.Updates = old.Updates
 		a.engine.Estimates = old.Estimates
 		a.engine.Alerts = old.Alerts
+		a.engine.Tracks = old.Tracks
+		a.engine.Outcomes = old.Outcomes
+		for key, done := range old.Completed {
+			if done {
+				a.engine.Completed[key] = true
+			}
+		}
+	}
+	if old != nil && (old.Dataset == nil || d == nil || old.Dataset.ID != d.ID) {
+		for key, t := range old.Tracks {
+			if t.Active() {
+				old.Retire(key, "dataset_changed", time.Now())
+			}
+		}
+		a.engine.Tracks = old.Tracks
+		a.engine.Outcomes = old.Outcomes
 	}
 	a.sources = sources
 	a.reporters = reporters
@@ -230,32 +273,6 @@ func enabled(routes, stops map[string]Override, stop, route string) bool {
 	}
 	return true
 }
-func (a *App) Recover(ctx context.Context) error {
-	type entry struct {
-		s string
-		b businput.Batch
-	}
-	var entries []entry
-	e := a.Store.Replay(ctx, time.Now().Add(-24*time.Hour), func(source string, raw []byte) error {
-		var b businput.Batch
-		if json.Unmarshal(raw, &b) == nil && b.Version == 1 && b.ID != "" {
-			entries = append(entries, entry{source, b})
-		}
-		return nil
-	})
-	if e != nil {
-		return e
-	}
-	for _, v := range entries {
-		a.mu.Lock()
-		src, ok := a.sources[v.s]
-		if ok && src.Enabled {
-			a.applyLocked(src, v.b, time.Now())
-		}
-		a.mu.Unlock()
-	}
-	return nil
-}
 func (a *App) Connect(nc *nats.Conn) error {
 	a.NATS = nc
 	prefix := "xact.app.v1." + a.Tenant + ".public_bus." + a.Scope
@@ -263,10 +280,28 @@ func (a *App) Connect(nc *nats.Conn) error {
 		return e
 	}
 	if _, e := nc.Subscribe(prefix+".ingest.*", func(m *nats.Msg) {
+		started := time.Now()
+		deadline, err := inputRequestDeadline(m, started)
+		if err != nil {
+			log.Printf("input request discarded: %v", err)
+			return
+		}
+		ctx, cancel := context.WithDeadline(a.ctx, deadline)
+		defer cancel()
 		source := m.Subject[strings.LastIndexByte(m.Subject, '.')+1:]
-		reply := a.Accept(a.ctx, source, m.Data, time.Now())
+		reply := a.Accept(ctx, source, m.Data, started)
+		elapsed := time.Since(started)
+		if ctx.Err() != nil {
+			log.Printf("input %s: processing deadline exceeded after %s; acknowledgment omitted", source, elapsed.Round(time.Millisecond))
+			return
+		}
 		raw, _ := json.Marshal(reply)
-		m.Respond(raw)
+		if err := m.Respond(raw); err != nil {
+			log.Printf("input %s: acknowledgment failed: %v", source, err)
+		}
+		if elapsed > 5*time.Second {
+			log.Printf("input %s: slow acknowledgment after %s", source, elapsed.Round(time.Millisecond))
+		}
 	}); e != nil {
 		return e
 	}
@@ -274,7 +309,13 @@ func (a *App) Connect(nc *nats.Conn) error {
 }
 func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Time) businput.Reply {
 	reply := businput.Reply{Results: []businput.Result{}}
-	fail := func(e error) businput.Reply { reply.Error = e.Error(); return reply }
+	fail := func(e error) businput.Reply {
+		a.mu.Lock()
+		a.engine.Counts["rejected_batches"]++
+		a.mu.Unlock()
+		reply.Error = e.Error()
+		return reply
+	}
 	if len(raw) > businput.MaxBatchBytes {
 		return fail(errors.New("input too large"))
 	}
@@ -327,13 +368,58 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 		a.mu.Unlock()
 		return fail(e)
 	}
-	duplicate, e := a.Store.JournalBatch(ctx, source, b.ID, observed, canonical, events)
+	var rollback *arrivals.Engine
+	var priorAssemblies map[string]*assembly
+	var priorStreamTimes map[string]time.Time
+	duplicate, fresh, e := a.Store.JournalBatch(ctx, source, b.ID, observed, canonical, events, func(tx *sql.Tx, newEvents map[string]bool) error {
+		rollback = a.engine.CloneState()
+		priorStreamTimes = maps.Clone(a.streamTimes)
+		priorAssemblies = map[string]*assembly{}
+		for key, part := range a.assemblies {
+			copy := *part
+			copy.Parts = maps.Clone(part.Parts)
+			copy.Fresh = maps.Clone(part.Fresh)
+			priorAssemblies[key] = &copy
+		}
+		if err := a.applyLocked(src, b, now, newEvents); err != nil {
+			return err
+		}
+		for _, event := range b.Events {
+			if newEvents[event.ID] && event.Type == "vehicle_observation" {
+				if err := a.Store.RecordTx(ctx, tx, source+"/"+event.ID, source, src.Purpose, "position", event.ObservedAt, event); err != nil {
+					return err
+				}
+			}
+		}
+		outcomes := append([]*arrivals.Track{}, a.engine.Outcomes...)
+		for _, t := range a.engine.Tracks {
+			outcomes = append(outcomes, t)
+		}
+		for _, t := range outcomes {
+			if t.State == "completed" {
+				id := t.DatasetID + "/" + t.Trip.Key()
+				if err := a.Store.SetValue(ctx, tx, "trip_completion", id, completion{t.DatasetID, t.Trip, t.ChangedAt}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 	if e != nil {
+		if rollback != nil {
+			a.engine = rollback
+			a.assemblies = priorAssemblies
+			a.streamTimes = priorStreamTimes
+		}
 		a.mu.Unlock()
 		return fail(e)
 	}
-	a.lastSeen[source] = now
-	e = a.applyLocked(src, b, now)
+	if duplicate {
+		a.engine.Counts["duplicate_batches"]++
+	} else {
+		a.lastSeen[source] = now
+	}
+	e = a.advanceLocked(ctx, now)
 	a.mu.Unlock()
 	if e != nil {
 		return fail(e)
@@ -346,15 +432,10 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 	}
 	for _, v := range b.Events {
 		status := "accepted"
-		if duplicate {
+		if duplicate || !fresh[v.ID] {
 			status = "duplicate"
 		}
 		reply.Results = append(reply.Results, businput.Result{ID: v.ID, Status: status})
-		if !duplicate && v.Type == "vehicle_observation" {
-			if err := a.Store.Record(ctx, source+"/"+v.ID, source, src.Purpose, "position", v.ObservedAt, v); err != nil {
-				log.Printf("observation history write failed: %v", err)
-			}
-		}
 	}
 	reply.OK = true
 	return reply
@@ -398,10 +479,12 @@ func (a *App) validateSnapshotLocked(src Source, b businput.Batch, now time.Time
 }
 func lenMustJSON(v any) int { b, _ := json.Marshal(v); return len(b) }
 
-func (a *App) applyLocked(src Source, b businput.Batch, now time.Time) error {
+func (a *App) applyLocked(src Source, b businput.Batch, now time.Time, fresh map[string]bool) error {
 	if b.Snapshot == nil {
 		for _, v := range b.Events {
-			a.engine.Apply(v)
+			if fresh[v.ID] {
+				a.applyEventLocked(src, v, now)
+			}
 		}
 		return nil
 	}
@@ -421,7 +504,7 @@ func (a *App) applyLocked(src Source, b businput.Batch, now time.Time) error {
 		if len(a.assemblies) > 32 {
 			return errors.New("snapshot assembly capacity reached")
 		}
-		v = &assembly{At: snap.Timestamp, Meta: *snap, Parts: map[int]businput.Batch{}, Created: now}
+		v = &assembly{At: snap.Timestamp, Meta: *snap, Parts: map[int]businput.Batch{}, Fresh: map[string]bool{}, Created: now}
 		a.assemblies[id] = v
 	}
 	if v.Meta.Chunks != snap.Chunks || v.Meta.Full != snap.Full || !v.At.Equal(snap.Timestamp) {
@@ -439,6 +522,11 @@ func (a *App) applyLocked(src Source, b businput.Batch, now time.Time) error {
 			return errors.New("snapshot exceeds assembly size limit")
 		}
 		v.Parts[snap.Chunk] = b
+		for id, ok := range fresh {
+			if ok {
+				v.Fresh[id] = true
+			}
+		}
 	}
 	if len(v.Parts) < snap.Chunks {
 		return nil
@@ -447,7 +535,9 @@ func (a *App) applyLocked(src Source, b businput.Batch, now time.Time) error {
 	for i := 0; i < snap.Chunks; i++ {
 		for _, e := range v.Parts[i].Events {
 			seen[e.EntityID] = true
-			a.engine.Apply(e)
+			if v.Fresh[e.ID] {
+				a.applyEventLocked(src, e, now)
+			}
 		}
 	}
 	if snap.Full {
@@ -476,7 +566,7 @@ func (a *App) Run(ctx context.Context) {
 			dirty = true
 		case now := <-ticker.C:
 			minute := now.Unix() / 60
-			if !dirty && minute == lastMinute {
+			if !dirty && minute == lastMinute && !a.lifecycleDue(now) {
 				continue
 			}
 			if err := a.Publish(ctx, now); err != nil {

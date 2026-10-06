@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"fleet-tracking/internal/arrivals"
 	"fleet-tracking/internal/busconfig"
 	"fleet-tracking/internal/businput"
 	"fleet-tracking/internal/gtfs"
@@ -70,8 +72,8 @@ func (a *App) Handle(ctx context.Context, op string, req Request, replySubject s
 	}
 	write := false
 	switch op {
-	case "get_status", "list_stops", "list_routes", "list_schedule", "list_archives":
-	case "import_start", "activate", "rollback", "set_override", "set_source", "set_assignment", "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":
+	case "get_status", "list_stops", "list_routes", "list_schedule", "list_archives", "list_trip_instances":
+	case "import_start", "activate", "rollback", "set_override", "set_source", "set_assignment", "end_assignment", "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":
 		write = true
 	default:
 		return fail("invalid", errors.New("unknown operation"))
@@ -128,6 +130,9 @@ type Filter struct {
 }
 
 func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state busconfig.State) (any, error) {
+	if op == "list_trip_instances" {
+		return a.tripChoices(ctx, raw)
+	}
 	if op == "get_status" {
 		datasets, e := a.Store.Datasets(ctx)
 		if e != nil {
@@ -143,7 +148,21 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 		for i := range reporters {
 			reporters[i].TokenHash = ""
 		}
-		return map[string]any{"state": state, "datasets": datasets, "jobs": jobs, "sources": sortedValues(a.sources), "reporters": reporters, "assignments": sortedValues(a.assignments), "feeds": a.Feeds, "environment": a.Environment, "last_seen": a.lastSeen, "active": a.engine.Dataset != nil}, nil
+		now := time.Now()
+		if err := a.advanceLocked(ctx, now); err != nil {
+			return nil, err
+		}
+		serviceDate := now.UTC().Format("2006-01-02")
+		if a.engine.Dataset != nil {
+			if zone, err := a.engine.Dataset.Timezone(); err == nil {
+				serviceDate = now.In(zone).Format("2006-01-02")
+			}
+		}
+		tracks := []arrivals.Track{}
+		for _, track := range sortedValues(a.engine.Tracks) {
+			tracks = append(tracks, *track)
+		}
+		return map[string]any{"lifecycle": tracks, "lifecycle_counts": maps.Clone(a.engine.Counts), "lifecycle_policy": a.engine.Policy, "service_date": serviceDate, "state": state, "datasets": datasets, "jobs": jobs, "sources": sortedValues(a.sources), "reporters": reporters, "assignments": sortedValues(a.assignments), "feeds": a.Feeds, "environment": a.Environment, "last_seen": maps.Clone(a.lastSeen), "active": a.engine.Dataset != nil}, nil
 	}
 	if op == "list_archives" {
 		files, e := os.ReadDir(a.ImportDir)
@@ -389,22 +408,47 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 		if e := ValidateSource(src, a.Environment); e != nil {
 			return nil, e
 		}
+	case "end_assignment":
+		var input struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(req.Payload, &input); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		var ok bool
+		assignment, ok = a.assignments[input.ID]
+		a.mu.Unlock()
+		if !ok {
+			return nil, errors.New("assignment not found")
+		}
+		assignment.ValidTo = time.Now()
+		if !assignment.ValidTo.After(assignment.ValidFrom) {
+			assignment.ValidTo = assignment.ValidFrom
+		}
 	case "set_assignment":
 		if e := json.Unmarshal(req.Payload, &assignment); e != nil {
 			return nil, e
 		}
-		if !businput.Token.MatchString(assignment.ID) || assignment.VehicleID == "" || assignment.ValidTo.Before(assignment.ValidFrom) || assignment.ValidTo.Sub(assignment.ValidFrom) > 48*time.Hour {
+		if !businput.Token.MatchString(assignment.ID) || assignment.VehicleID == "" || !assignment.ValidTo.After(assignment.ValidFrom) || assignment.ValidTo.Sub(assignment.ValidFrom) > 48*time.Hour {
 			return nil, errors.New("assignment needs a valid ID and a time window up to 48 hours")
 		}
 		a.mu.Lock()
 		d := a.engine.Dataset
 		reporter, ok := a.reporters[assignment.ReporterID]
-		validTrip := d != nil && d.Trips[assignment.Trip.TripID] != nil
+		normalized, _, validTrip := arrivals.NormalizeTrip(d, assignment.Trip)
 		if validTrip {
-			validTrip = d.ServiceActive(d.Trips[assignment.Trip.TripID].ServiceID, assignment.Trip.ServiceDate)
+			assignment.Trip = normalized
+		}
+		if a.engine.Completed[assignment.Trip.Key()] {
+			validTrip = false
 		}
 		for _, other := range a.assignments {
-			if other.ID != assignment.ID && other.VehicleID == assignment.VehicleID && assignment.ValidFrom.Before(other.ValidTo) && other.ValidFrom.Before(assignment.ValidTo) {
+			overlap := assignment.ValidFrom.Before(other.ValidTo) && other.ValidFrom.Before(assignment.ValidTo)
+			if other.ID != assignment.ID && overlap && (other.VehicleID == assignment.VehicleID || a.Environment == "production" && func() bool {
+				ref, _, valid := arrivals.NormalizeTrip(d, other.Trip)
+				return valid && ref.Key() == assignment.Trip.Key()
+			}()) {
 				validTrip = false
 			}
 		}
@@ -427,7 +471,7 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 			return override, a.Store.SetValue(ctx, tx, override.Kind, override.ID, Override{override.Enabled, override.Name})
 		case "set_source":
 			return src, a.Store.SetValue(ctx, tx, "source", src.ID, src)
-		case "set_assignment":
+		case "set_assignment", "end_assignment":
 			return assignment, a.Store.SetValue(ctx, tx, "assignment", assignment.ID, assignment)
 		case "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":
 			return manual.value, a.Store.SetValue(ctx, tx, manual.kind, manual.id, manual.value)

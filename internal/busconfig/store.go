@@ -413,6 +413,17 @@ func (s *Store) Record(ctx context.Context, id, source, purpose, kind string, at
 	_, e = s.Exec(ctx, `INSERT INTO observation(id,source_id,purpose,kind,observed_at_ms,data) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, source, purpose, kind, at.UnixMilli(), string(raw))
 	return e
 }
+
+// RecordTx journals history in the input transaction, avoiding one commit per vehicle.
+func (s *Store) RecordTx(ctx context.Context, tx *sql.Tx, id, source, purpose, kind string, at time.Time, data any) error {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	_, err = s.TxExec(ctx, tx, `INSERT INTO observation(id,source_id,purpose,kind,observed_at_ms,data) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, source, purpose, kind, at.UnixMilli(), string(raw))
+	return err
+}
+
 func (s *Store) Cleanup(ctx context.Context, now time.Time) error {
 	if _, e := s.Exec(ctx, `DELETE FROM telemetry_inbox WHERE received_at_ms<?`, now.Add(-48*time.Hour).UnixMilli()); e != nil {
 		return e
@@ -490,16 +501,17 @@ func (s *Store) ReconcileSlots(ctx context.Context, d *gtfs.Dataset, enabled fun
 }
 
 // JournalBatch atomically checks event identity and persists the recoverable batch.
-// Event records are deduplication markers; batch records are replayed in receipt order.
-func (s *Store) JournalBatch(ctx context.Context, source, batchID string, observed time.Time, raw []byte, events map[string][]byte) (bool, error) {
+// Fresh event IDs prevent re-uploaded batches from reactivating retired buses.
+func (s *Store) JournalBatch(ctx context.Context, source, batchID string, observed time.Time, raw []byte, events map[string][]byte, apply ...func(*sql.Tx, map[string]bool) error) (bool, map[string]bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, e := s.DB.BeginTx(ctx, nil)
 	if e != nil {
-		return false, e
+		return false, nil, e
 	}
 	defer tx.Rollback()
 	duplicate := false
+	fresh := map[string]bool{}
 	put := func(id string, data []byte) error {
 		h := sha256.Sum256(data)
 		hash := hex.EncodeToString(h[:])
@@ -508,6 +520,9 @@ func (s *Store) JournalBatch(ctx context.Context, source, batchID string, observ
 			return e
 		}
 		n, _ := res.RowsAffected()
+		if n > 0 && strings.HasPrefix(id, "event/") {
+			fresh[strings.TrimPrefix(id, "event/")] = true
+		}
 		if n == 0 {
 			var old string
 			if e = tx.QueryRowContext(ctx, s.q(`SELECT payload_hash FROM telemetry_inbox WHERE source_id=? AND event_id=?`), source, id).Scan(&old); e != nil {
@@ -524,12 +539,19 @@ func (s *Store) JournalBatch(ctx context.Context, source, batchID string, observ
 	}
 	for id, v := range events {
 		if e = put("event/"+id, v); e != nil {
-			return false, e
+			return false, nil, e
 		}
 	}
 	if e = put("batch/"+batchID, raw); e != nil {
-		return false, e
+		return false, nil, e
 	}
-	return duplicate, tx.Commit()
+	if !duplicate {
+		for _, fn := range apply {
+			if err := fn(tx, fresh); err != nil {
+				return false, nil, err
+			}
+		}
+	}
+	return duplicate, fresh, tx.Commit()
 }
 func (s *Store) Query(query string) string { return s.q(query) }

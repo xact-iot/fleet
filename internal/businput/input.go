@@ -178,6 +178,11 @@ func ConnectFromEnv(name string) (*nats.Conn, error) {
 	}
 	return nats.Connect(url, opts...)
 }
+
+// Feed acknowledgments finish before XACT's 30-second dynamic reply grant expires.
+const RequestTimeout = 25 * time.Second
+const RequestDeadlineHeader = "X-Public-Bus-Deadline"
+
 func Send(ctx context.Context, nc *nats.Conn, subject string, b Batch) error {
 	raw, e := json.Marshal(b)
 	if e != nil {
@@ -186,9 +191,12 @@ func Send(ctx context.Context, nc *nats.Conn, subject string, b Batch) error {
 	if len(raw) > MaxBatchBytes {
 		return errors.New("batch exceeds input payload limit")
 	}
-	c, cancel := context.WithTimeout(ctx, 10*time.Second)
+	c, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
-	msg, e := nc.RequestWithContext(c, subject, raw)
+	request := &nats.Msg{Subject: subject, Data: raw, Header: nats.Header{}}
+	deadline, _ := c.Deadline()
+	request.Header.Set(RequestDeadlineHeader, fmt.Sprint(deadline.UnixMilli()))
+	msg, e := nc.RequestMsgWithContext(c, request)
 	if e != nil {
 		return e
 	}

@@ -19,6 +19,7 @@ type Estimate struct {
 	ObservedAt time.Time
 	Progress   float64
 	Source     string
+	Confidence string
 }
 type Arrival struct {
 	TripID      string    `json:"trip_id"`
@@ -27,9 +28,18 @@ type Arrival struct {
 	Minutes     int       `json:"minutes"`
 	Destination string    `json:"destination"`
 	Source      string    `json:"source"`
+	Delay       int       `json:"delay_seconds"`
+	Confidence  string    `json:"confidence"`
+	ObservedAt  time.Time `json:"observed_at,omitempty"`
 }
 type Board map[string]map[string][]Arrival
 type Engine struct {
+	Outcomes            []*Track
+	Counts              map[string]int
+	Policy              Policy
+	Tracks              map[string]*Track
+	Completed           map[string]bool
+	SourceMaxAges       map[string]time.Duration
 	Dataset             *gtfs.Dataset
 	Estimates           map[string]Estimate
 	Updates             map[string]businput.Event
@@ -43,9 +53,11 @@ type Engine struct {
 }
 
 func New(d *gtfs.Dataset) *Engine {
-	return &Engine{Dataset: d, Estimates: map[string]Estimate{}, Updates: map[string]businput.Event{}, Vehicles: map[string]businput.Event{}, Alerts: map[string]businput.Event{}, MaxAge: 90 * time.Second, Horizon: 2 * time.Hour, shapeDistances: map[string][]float64{}, stopProgress: map[string][]float64{}}
+	return &Engine{Counts: map[string]int{}, Policy: DefaultPolicy(), Tracks: map[string]*Track{}, Completed: map[string]bool{}, SourceMaxAges: map[string]time.Duration{}, Dataset: d, Estimates: map[string]Estimate{}, Updates: map[string]businput.Event{}, Vehicles: map[string]businput.Event{}, Alerts: map[string]businput.Event{}, MaxAge: 90 * time.Second, Horizon: 2 * time.Hour, shapeDistances: map[string][]float64{}, stopProgress: map[string][]float64{}}
 }
-func (e *Engine) Apply(v businput.Event) {
+func (e *Engine) Apply(v businput.Event) { e.ApplyAt(v, v.ObservedAt) }
+func (e *Engine) ApplyAt(v businput.Event, now time.Time) {
+	e.Advance(now)
 	if v.Deleted {
 		switch v.Type {
 		case "trip_update":
@@ -57,6 +69,7 @@ func (e *Engine) Apply(v businput.Event) {
 		case "vehicle_observation":
 			for k, old := range e.Vehicles {
 				if old.Source == v.Source && old.EntityID == v.EntityID {
+					e.Retire(k, "source_removed", now)
 					delete(e.Vehicles, k)
 				}
 			}
@@ -70,11 +83,21 @@ func (e *Engine) Apply(v businput.Event) {
 		if v.Position == nil {
 			return
 		}
+		normalized, _, valid := NormalizeTrip(e.Dataset, v.Position.Trip)
+		if valid {
+			pos := *v.Position
+			pos.Trip = normalized
+			v.Position = &pos
+		}
 		key := v.Source + "/" + v.Position.VehicleID
+		if !e.beginObservation(v, now) {
+			return
+		}
 		old, ok := e.Vehicles[key]
 		if ok && !v.ObservedAt.After(old.ObservedAt) {
 			return
 		}
+		v.Position = e.withBearing(v, old)
 		e.Vehicles[key] = v
 		e.observe(v)
 	case "trip_update":
@@ -98,6 +121,7 @@ func (e *Engine) CompleteSnapshot(source, stream string, seen map[string]bool, a
 	case "positions":
 		for k, v := range e.Vehicles {
 			if v.Source == source && !seen[v.EntityID] && !v.ObservedAt.After(at) {
+				e.Retire(k, "source_removed", at)
 				delete(e.Vehicles, k)
 			}
 		}
@@ -123,33 +147,57 @@ func (e *Engine) observe(v businput.Event) {
 		return
 	}
 	p := v.Position
+	prev, has := e.Estimates[p.Trip.Key()]
+	delete(e.Estimates, p.Trip.Key())
+	ref, offset, valid := NormalizeTrip(e.Dataset, p.Trip)
 	t := e.Dataset.Trips[p.Trip.TripID]
-	if t == nil || p.Trip.ServiceDate == "" || !e.Dataset.ServiceActive(t.ServiceID, p.Trip.ServiceDate) {
+	track := e.Tracks[v.Source+"/"+p.VehicleID]
+	if track == nil {
 		return
 	}
-	if p.Accuracy != nil && *p.Accuracy > 100 {
+	track.Confidence = "unavailable"
+	if !valid {
 		return
 	}
+
 	loc, err := e.Dataset.Timezone()
 	if err != nil {
 		return
 	}
 	times := gtfs.EffectiveTimes(t)
+	for i := range times {
+		if times[i] >= 0 {
+			times[i] += offset
+		}
+	}
 	base, err := gtfs.ServiceTime(p.Trip.ServiceDate, 0, loc)
 	if err != nil {
 		return
 	}
 	elapsed := int(v.ObservedAt.Sub(base).Seconds())
-	if len(times) < 2 || elapsed < times[0]-3600 || elapsed > times[len(times)-1]+3600 {
+	if len(times) < 2 {
 		return
 	}
-	key := p.Trip.Key()
-	prev, has := e.Estimates[key]
+	key := ref.Key()
 	if has && !v.ObservedAt.After(prev.ObservedAt) {
 		return
 	}
-	progress, dist, ok := e.match(t, p.Lat, p.Lon, prev.Progress, has)
-	if !ok || dist > 100 {
+	delete(e.Estimates, key)
+	previous := track.Progress
+	hasProgress := track.matchCount > 0
+	var heading *float64
+	if p.Speed != nil && *p.Speed > 2 {
+		heading = p.Bearing
+	}
+	progress, dist, ok := e.match(t, p.Lat, p.Lon, previous, hasProgress, heading)
+	points, _ := e.geometry(t)
+	distance := math.Inf(1)
+	for i := 1; i < len(points); i++ {
+		_, candidate := project(p.Lat, p.Lon, points[i-1].Lat, points[i-1].Lon, points[i].Lat, points[i].Lon)
+		distance = math.Min(distance, candidate)
+	}
+	e.quality(v, t, track, progress, distance, ok && dist <= 100)
+	if !track.Active() || track.Confidence == "unavailable" {
 		return
 	}
 	stops := e.tripProgress(t)
@@ -160,14 +208,19 @@ func (e *Engine) observe(v businput.Event) {
 	scheduled := float64(times[index])
 	if index > 0 && stops[index] > stops[index-1] && times[index] >= 0 && times[index-1] >= 0 {
 		ratio := (progress - stops[index-1]) / (stops[index] - stops[index-1])
-		scheduled = float64(times[index-1]) + ratio*float64(times[index]-times[index-1])
+		from := times[index-1]
+		if departure := t.Stops[index-1].Departure; departure != nil && *departure+offset >= from && *departure+offset <= times[index] {
+			from = *departure + offset
+		}
+		scheduled = float64(from) + ratio*float64(times[index]-from)
 	}
 	if scheduled < 0 {
+		track.Confidence = "unavailable"
 		return
 	}
 	delay := elapsed - int(scheduled)
-	if abs(delay) > 2700 {
-		return
+	if has && v.ObservedAt.Sub(prev.ObservedAt) <= e.Age(v.Source) && abs(delay-prev.Delay) < 120 {
+		delay = (delay + prev.Delay) / 2
 	}
 	passed := -1
 	for i, sp := range stops {
@@ -178,7 +231,8 @@ func (e *Engine) observe(v businput.Event) {
 	if has && passed < prev.Passed {
 		passed = prev.Passed
 	}
-	e.Estimates[key] = Estimate{Trip: p.Trip, Delay: delay, Passed: passed, ObservedAt: v.ObservedAt, Progress: progress, Source: v.Source}
+	track.Delay = delay
+	e.Estimates[key] = Estimate{Trip: ref, Delay: delay, Passed: passed, ObservedAt: v.ObservedAt, Progress: progress, Source: v.Source, Confidence: track.Confidence}
 }
 func abs(v int) int {
 	if v < 0 {
@@ -247,6 +301,9 @@ func (e *Engine) tripProgress(t *gtfs.Trip) []float64 {
 				at = p
 			}
 		}
+		if i == len(t.Stops)-1 && len(points) > 1 && Distance(s.Lat, s.Lon, points[len(points)-1].Lat, points[len(points)-1].Lon) < 50 {
+			at = dist[len(dist)-1]
+		}
 		out[i] = at
 		min = at
 		if i > 0 && st.StopID == t.Stops[i-1].StopID {
@@ -256,7 +313,7 @@ func (e *Engine) tripProgress(t *gtfs.Trip) []float64 {
 	e.stopProgress[t.ID] = out
 	return out
 }
-func (e *Engine) match(t *gtfs.Trip, lat, lon, previous float64, has bool) (float64, float64, bool) {
+func (e *Engine) match(t *gtfs.Trip, lat, lon, previous float64, has bool, heading ...*float64) (float64, float64, bool) {
 	points, dist := e.geometry(t)
 	best := math.Inf(1)
 	progress := 0.0
@@ -264,6 +321,15 @@ func (e *Engine) match(t *gtfs.Trip, lat, lon, previous float64, has bool) (floa
 	for i := 1; i < len(points); i++ {
 		f, d := project(lat, lon, points[i-1].Lat, points[i-1].Lon, points[i].Lat, points[i].Lon)
 		p := dist[i-1] + f*(dist[i]-dist[i-1])
+		if len(heading) > 0 && heading[0] != nil {
+			angle := math.Abs(bearing(points[i-1].Lat, points[i-1].Lon, points[i].Lat, points[i].Lon) - *heading[0])
+			if angle > 180 {
+				angle = 360 - angle
+			}
+			if angle > 100 {
+				continue
+			}
+		}
 		if has && (p < previous-50 || p > previous+3000) {
 			continue
 		}
@@ -275,9 +341,16 @@ func (e *Engine) match(t *gtfs.Trip, lat, lon, previous float64, has bool) (floa
 			ambiguous = true
 		}
 	}
+	if !has && ambiguous && len(t.Stops) > 0 {
+		first := e.Dataset.Stops[t.Stops[0].StopID]
+		if Distance(lat, lon, first.Lat, first.Lon) < 50 && progress < 100 {
+			ambiguous = false
+		}
+	}
 	return progress, best, !ambiguous && !math.IsInf(best, 1)
 }
 func (e *Engine) Boards(now time.Time, enabled func(string, string) bool) Board {
+	e.Advance(now)
 	out := Board{}
 	d := e.Dataset
 	if d == nil {
@@ -358,16 +431,19 @@ func (e *Engine) Boards(now time.Time, enabled func(string, string) bool) Board 
 					x := times[0] + offset
 					ref.StartTime = gtfs.FormatTime(&x)
 				}
+				if e.Completed[ref.Key()] {
+					continue
+				}
 				estimate, hasEstimate := e.Estimates[ref.Key()]
 				if !hasEstimate && len(freq[id]) == 0 {
 					estimate, hasEstimate = estimateByTripDate[id+"/"+date]
 				}
-				freshEstimate := hasEstimate && now.Sub(estimate.ObservedAt) <= e.MaxAge
+				freshEstimate := hasEstimate && now.Sub(estimate.ObservedAt) <= e.Age(estimate.Source)
 				update, hasUpdate := e.Updates[ref.Key()]
 				if !hasUpdate && len(freq[id]) == 0 {
 					update, hasUpdate = updateByTripDate[id+"/"+date]
 				}
-				freshUpdate := hasUpdate && now.Sub(update.ObservedAt) <= e.MaxAge
+				freshUpdate := hasUpdate && now.Sub(update.ObservedAt) <= e.Age(update.Source)
 				if !freshEstimate && !freshUpdate {
 					first := base.Add(time.Duration(times[0]+offset) * time.Second)
 					last := base.Add(time.Duration(times[len(times)-1]+offset) * time.Second)
@@ -408,7 +484,16 @@ func (e *Engine) Boards(now time.Time, enabled func(string, string) bool) Board 
 							skip = true
 						}
 						at = scheduled.Add(time.Duration(estimate.Delay) * time.Second)
+						remaining := math.Max(0, e.tripProgress(t)[i]-estimate.Progress)
+						earliest := estimate.ObservedAt.Add(time.Duration(remaining/30) * time.Second)
+						if at.Before(earliest) {
+							at = earliest
+						}
 						source = "estimated"
+						if departure := t.Stops[0].Departure; departure != nil && estimate.Progress <= e.tripProgress(t)[0]+20 && estimate.ObservedAt.Before(base.Add(time.Duration(*departure+offset)*time.Second)) {
+							at = scheduled
+							source = "scheduled"
+						}
 					}
 					if freshUpdate && e.ProviderPredictions {
 						if su != nil && su.Relationship == "NO_DATA" {
@@ -459,7 +544,20 @@ func (e *Engine) Boards(now time.Time, enabled func(string, string) bool) Board 
 					if out[st.StopID] == nil {
 						out[st.StopID] = map[string][]Arrival{}
 					}
-					out[st.StopID][t.RouteID] = append(out[st.StopID][t.RouteID], Arrival{fmt.Sprintf("%s/%s/%s", id, date, ref.StartTime), st.Sequence, at, mins, head, source})
+					out[st.StopID][t.RouteID] = append(out[st.StopID][t.RouteID], Arrival{TripID: fmt.Sprintf("%s/%s/%s", id, date, ref.StartTime), Sequence: st.Sequence, At: at, Minutes: mins, Destination: head, Source: source, Delay: int(at.Sub(scheduled).Seconds()), Confidence: func() string {
+						if source == "estimated" {
+							return estimate.Confidence
+						}
+						return source
+					}(), ObservedAt: func() time.Time {
+						if source == "estimated" {
+							return estimate.ObservedAt
+						}
+						if source == "realtime" {
+							return update.ObservedAt
+						}
+						return time.Time{}
+					}()})
 				}
 			}
 		}

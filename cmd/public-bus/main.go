@@ -67,6 +67,9 @@ func main() {
 		log.Printf("Staged dataset %s: %d routes, %d stops, %d trips; activate in the XACT configuration widget", summary.ID, summary.Routes, summary.Stops, summary.Trips)
 		return
 	}
+	if e = app.ConfigureLifecycleFromEnv(); e != nil {
+		log.Fatal(e)
+	}
 	log.Printf("public bus startup: configuration loaded; connecting to XACT")
 	nc, e := businput.ConnectFromEnv("public-bus-application")
 	if e != nil {
@@ -80,10 +83,7 @@ func main() {
 	}
 	app.Publisher = pub
 	app.Authorizer = publicbus.XACTAuthorizer{URL: businput.Env("XACT_API_URL", "http://127.0.0.1:8080/xact")}
-	log.Printf("public bus startup: recovering recent bus observations")
-	if e = app.Recover(ctx); e != nil {
-		log.Fatal(e)
-	}
+	log.Printf("public bus startup: waiting for new bus telemetry")
 	if e = app.Connect(nc); e != nil {
 		log.Fatal(e)
 	}

@@ -35,6 +35,8 @@ type tagData struct {
 }
 
 type ingestEvent struct {
+	Operation  string  `json:"operation,omitempty"`
+	Session    string  `json:"session,omitempty"`
 	Tenant     string  `json:"tenant"`
 	Zone       string  `json:"zone"`
 	DeviceType string  `json:"device_type"`
@@ -139,11 +141,19 @@ func (p *Publisher) PublishDevice(ctx context.Context, deviceType, id string, gr
 		subject += ".zone." + p.zone
 	}
 	subject += "." + deviceType + "." + id
-	raw, err := json.Marshal(ingestEvent{Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: id, TagData: tagData{Groups: groups, TSUnixMilli: time.Now().UnixMilli()}})
+	session := ""
+	if meta := groups["meta"]; meta != nil {
+		session, _ = meta["session"].(string)
+	}
+	raw, err := json.Marshal(ingestEvent{Session: session, Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: id, TagData: tagData{Groups: groups, TSUnixMilli: time.Now().UnixMilli()}})
 	if err != nil {
 		return err
 	}
-	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	timeout := 5 * time.Second
+	if session != "" {
+		timeout = 35 * time.Second
+	}
+	c, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	reply, err := p.conn.RequestWithContext(c, subject, raw)
 	if err != nil {
@@ -168,4 +178,34 @@ func validDeviceTypePath(path string) bool {
 		}
 	}
 	return true
+}
+
+// DeleteDevice permanently retires this session path; the next session has a new name.
+func (p *Publisher) DeleteDevice(ctx context.Context, deviceType, id string) error {
+	if !validDeviceTypePath(deviceType) || !subjectToken.MatchString(id) || len(id) > 64 {
+		return errors.New("invalid XACT device identity")
+	}
+	subject := "xact.internal.delete_request." + p.tenant
+	if p.zone != "" {
+		subject += ".zone." + p.zone
+	}
+	subject += "." + deviceType + "." + id
+	raw, err := json.Marshal(ingestEvent{Operation: "delete", Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: id})
+	if err != nil {
+		return err
+	}
+	c, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	msg, err := p.conn.RequestWithContext(c, subject, raw)
+	if err != nil {
+		return err
+	}
+	var result ingestReply
+	if err = json.Unmarshal(msg.Data, &result); err != nil {
+		return err
+	}
+	if result.Status != "accepted" {
+		return fmt.Errorf("XACT delete rejected: %s", result.Error)
+	}
+	return nil
 }

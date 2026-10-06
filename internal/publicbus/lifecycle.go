@@ -1,0 +1,153 @@
+package publicbus
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"time"
+
+	"fleet-tracking/internal/arrivals"
+	"fleet-tracking/internal/businput"
+)
+
+type completion struct {
+	Dataset string           `json:"dataset"`
+	Trip    businput.TripRef `json:"trip"`
+	At      time.Time        `json:"at"`
+}
+
+// advanceLocked runs even with no ingest, and records outcomes before RTDB deletion.
+func (a *App) advanceLocked(ctx context.Context, now time.Time) error {
+	e := a.engine
+	e.Advance(now)
+	for key, t := range e.Tracks {
+		if t.Active() {
+			src := a.sources[t.Source]
+			if !src.Enabled {
+				e.Retire(key, "source_disabled", now)
+			} else if src.Kind == "mobile" {
+				assignment, ok := a.assignments[t.AssignmentID]
+				reporter, reporterOK := a.reporters[assignment.ReporterID]
+				ref, _, valid := arrivals.NormalizeTrip(e.Dataset, assignment.Trip)
+				if !valid || !ok || !reporterOK || !reporter.Enabled || reporter.SourceID != t.Source || reporter.VehicleID != t.VehicleID || assignment.VehicleID != t.VehicleID || ref.Key() != t.Trip.Key() || now.Before(assignment.ValidFrom) || !now.Before(assignment.ValidTo) {
+					e.Retire(key, "assignment_ended", now)
+				}
+			}
+		}
+	}
+	outcomes := append([]*arrivals.Track{}, e.Outcomes...)
+	for _, t := range e.Tracks {
+		outcomes = append(outcomes, t)
+	}
+	for _, t := range outcomes {
+		if t.State == "completed" && e.Dataset != nil {
+			id := t.DatasetID + "/" + t.Trip.Key()
+			if !a.savedCompletions[id] {
+				raw, _ := json.Marshal(completion{t.DatasetID, t.Trip, t.ChangedAt})
+				if _, err := a.Store.Exec(ctx, `INSERT INTO config_value(kind,id,data) VALUES('trip_completion',?,?) ON CONFLICT(kind,id) DO NOTHING`, id, string(raw)); err != nil {
+					return err
+				}
+				a.savedCompletions[id] = true
+			}
+		}
+		outcome := fmt.Sprintf("%s/%s/%s/%d", t.Session, t.State, t.Reason, t.ChangedAt.UnixNano())
+		if a.recordedOutcomes[t.Session] != outcome {
+			if err := a.Store.Record(ctx, "lifecycle/"+outcome, t.Source, a.sources[t.Source].Purpose, "lifecycle", t.ChangedAt, t); err != nil {
+				return err
+			}
+			a.recordedOutcomes[t.Session] = outcome
+			select {
+			case a.syncNeeded <- struct{}{}:
+			default:
+			}
+		}
+	}
+	e.Outcomes = nil
+	return nil
+}
+func (a *App) applyEventLocked(src Source, v businput.Event, now time.Time) {
+	if v.Position != nil && v.Type == "vehicle_observation" && src.Kind == "mobile" {
+		p := v.Position
+		assignment, ok := a.assignments[p.AssignmentID]
+		reporter, reporterOK := a.reporters[assignment.ReporterID]
+		if !ok || !reporterOK || !reporter.Enabled || reporter.SourceID != src.ID || reporter.VehicleID != p.VehicleID || assignment.VehicleID != p.VehicleID || v.ObservedAt.Before(assignment.ValidFrom) || !v.ObservedAt.Before(assignment.ValidTo) || !now.Before(assignment.ValidTo) {
+			a.engine.Counts["unassigned"]++
+			return
+		}
+		ref, _, valid := arrivals.NormalizeTrip(a.engine.Dataset, assignment.Trip)
+		if !valid {
+			a.engine.Counts["unmatched_trip"]++
+			return
+		}
+		pos := *p
+		pos.Trip = ref
+		v.Position = &pos
+	}
+	a.engine.ApplyAt(v, now)
+}
+
+// ConfigureLifecycleFromEnv accepts explicit operational tuning without changing source freshness.
+func (a *App) ConfigureLifecycleFromEnv() error {
+	p := arrivals.DefaultPolicy()
+	for name, target := range map[string]*time.Duration{"PUBLIC_BUS_INACTIVITY_TIMEOUT": &p.Inactivity, "PUBLIC_BUS_TERMINAL_DWELL": &p.TerminalDwell, "PUBLIC_BUS_DEVIATION_DURATION": &p.DeviationDuration, "PUBLIC_BUS_RECOVERY_DURATION": &p.RecoveryDuration} {
+		if raw := os.Getenv(name); raw != "" {
+			v, err := time.ParseDuration(raw)
+			if err != nil || v <= 0 {
+				return fmt.Errorf("invalid %s", name)
+			}
+			*target = v
+		}
+	}
+	for name, target := range map[string]*float64{"PUBLIC_BUS_TERMINAL_RADIUS_M": &p.TerminalRadius, "PUBLIC_BUS_DEVIATION_DISTANCE_M": &p.DeviationDistance, "PUBLIC_BUS_RECOVERY_DISTANCE_M": &p.RecoveryDistance} {
+		if raw := os.Getenv(name); raw != "" {
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || v <= 0 || math.IsInf(v, 0) || math.IsNaN(v) {
+				return fmt.Errorf("invalid %s", name)
+			}
+			*target = v
+		}
+	}
+	for name, target := range map[string]*bool{"PUBLIC_BUS_TERMINAL_COMPLETION": &p.TerminalEnabled, "PUBLIC_BUS_DEVIATION_DETECTION": &p.DeviationEnabled} {
+		if raw := os.Getenv(name); raw != "" {
+			v, err := strconv.ParseBool(raw)
+			if err != nil {
+				return fmt.Errorf("invalid %s", name)
+			}
+			*target = v
+		}
+	}
+	if p.RecoveryDistance >= p.DeviationDistance {
+		return fmt.Errorf("recovery corridor must be narrower than deviation corridor")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.engine.Policy = p
+	return nil
+}
+
+// Wake synchronization at lifecycle deadlines even between minute board updates.
+func (a *App) lifecycleDue(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, t := range a.engine.Tracks {
+		if !t.Active() {
+			continue
+		}
+		age := now.Sub(t.ObservedAt)
+		if age >= a.engine.Policy.Inactivity || t.State == "active" && age > a.engine.Age(t.Source) || a.engine.TerminalCompletionDue(t, now) {
+			return true
+		}
+		if src := a.sources[t.Source]; !src.Enabled {
+			return true
+		} else if src.Kind == "mobile" {
+			assignment, ok := a.assignments[t.AssignmentID]
+			if !ok || !now.Before(assignment.ValidTo) {
+				return true
+			}
+		}
+	}
+	return false
+}
