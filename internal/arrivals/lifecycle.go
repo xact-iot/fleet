@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"math"
-	"strings"
 	"time"
 
 	"fleet-tracking/internal/businput"
@@ -69,18 +68,7 @@ func SessionName(vehicle string) (string, string) {
 		panic(err)
 	}
 	session := hex.EncodeToString(b[:])
-	var name strings.Builder
-	for _, c := range vehicle {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' {
-			name.WriteRune(c)
-		} else {
-			name.WriteByte('_')
-		}
-		if name.Len() >= 30 {
-			break
-		}
-	}
-	return session, "bus_" + name.String() + "_" + session
+	return session, vehicle
 }
 func (e *Engine) Age(source string) time.Duration {
 	if age := e.SourceMaxAges[source]; age > 0 {

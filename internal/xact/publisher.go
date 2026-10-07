@@ -180,8 +180,13 @@ func validDeviceTypePath(path string) bool {
 	return true
 }
 
-// DeleteDevice permanently retires this session path; the next session has a new name.
+// DeleteDevice retires a legacy unversioned device path.
 func (p *Publisher) DeleteDevice(ctx context.Context, deviceType, id string) error {
+	return p.DeleteDeviceSession(ctx, deviceType, id, "")
+}
+
+// DeleteDeviceSession retires only this trip session at a reusable vehicle path.
+func (p *Publisher) DeleteDeviceSession(ctx context.Context, deviceType, id, session string) error {
 	if !validDeviceTypePath(deviceType) || !subjectToken.MatchString(id) || len(id) > 64 {
 		return errors.New("invalid XACT device identity")
 	}
@@ -190,7 +195,7 @@ func (p *Publisher) DeleteDevice(ctx context.Context, deviceType, id string) err
 		subject += ".zone." + p.zone
 	}
 	subject += "." + deviceType + "." + id
-	raw, err := json.Marshal(ingestEvent{Operation: "delete", Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: id})
+	raw, err := json.Marshal(ingestEvent{Operation: "delete", Session: session, Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: id})
 	if err != nil {
 		return err
 	}

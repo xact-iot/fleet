@@ -47,3 +47,22 @@ func TestVehiclesPublishBelowBusesAndIgnoreOldRootDevices(t *testing.T) {
 		t.Fatalf("unexpected legacy publication: %#v", publisher.devices)
 	}
 }
+
+func TestBusSnapshotPublishesVehicleLabelWithoutChangingDeviceName(t *testing.T) {
+	app := testApp(t, "demo")
+	now := time.Now().UTC()
+	app.engine = arrivals.New(&gtfs.Dataset{})
+	app.sources["translink"] = Source{ID: "translink", Kind: "translink", Purpose: "demo", Enabled: true, MaxAgeSeconds: 90}
+	for i, label := range []string{"81207", "Bus 07 – Express", ""} {
+		at := now.Add(time.Duration(i) * time.Second)
+		app.engine.Apply(businput.Event{Source: "translink", Type: "vehicle_observation", ObservedAt: at, Position: &businput.Position{VehicleID: "internal-123", VehicleLabel: label, Lat: 49.28, Lon: -123.12}})
+		snapshots := app.Snapshots(at)
+		if len(snapshots) != 1 {
+			t.Fatalf("snapshots: %#v", snapshots)
+		}
+		meta := snapshots[0].Groups["meta"]
+		if snapshots[0].ID != "internal-123" || meta["vehicle_id"] != "internal-123" || meta["vehicle_label"] != label {
+			t.Fatalf("public label and identity: %#v", snapshots[0])
+		}
+	}
+}

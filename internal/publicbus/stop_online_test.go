@@ -52,6 +52,9 @@ func TestInactiveStopRemainsOnlineAndStartupRefreshesHeartbeat(t *testing.T) {
 	if len(publisher.groups) != 1 || publisher.groups[0]["meta"]["online"] != true || publisher.groups[0]["status"]["active"] != false {
 		t.Fatalf("inactive stop heartbeat: %#v", publisher.groups)
 	}
+	if got := publisher.groups[0]["display"]["arrivals_html"]; got != "" {
+		t.Fatalf("inactive stop should clear arrival HTML: %v", got)
+	}
 	// Unchanged periodic snapshots stay quiet, but startup repairs the online
 	// tag even when the app's saved acknowledgement already says it is true.
 	if err = app.Publish(ctx, now.Add(time.Second)); err != nil {

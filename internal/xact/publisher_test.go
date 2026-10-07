@@ -131,3 +131,24 @@ func TestDeleteUsesSeparateAuthorizedSubject(t *testing.T) {
 		t.Fatal("unsafe identity accepted")
 	}
 }
+
+func TestDeleteDeviceSessionUsesVehicleIDAndCarriesSession(t *testing.T) {
+	conn := &fakeRequester{reply: `{"status":"accepted"}`}
+	p, err := NewPublisher(conn, "default", "north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.DeleteDeviceSession(context.Background(), "PUBLIC_BUS.BUSES", "81207", "trip-one"); err != nil {
+		t.Fatal(err)
+	}
+	if conn.subject != "xact.internal.delete_request.default.zone.north.PUBLIC_BUS.BUSES.81207" {
+		t.Fatal(conn.subject)
+	}
+	var event ingestEvent
+	if err = json.Unmarshal(conn.data, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Session != "trip-one" || event.DeviceName != "81207" || event.Operation != "delete" {
+		t.Fatalf("session delete payload: %#v", event)
+	}
+}

@@ -337,3 +337,13 @@ func TestTerminalSequenceCanRecoverLaggingGeometryMatch(t *testing.T) {
 		t.Fatalf("final sequence ignored: %#v", track)
 	}
 }
+
+func TestBusDeviceNameIsExactlyVehicleIDAcrossSessions(t *testing.T) {
+	for _, id := range []string{"81207", "00123", "BUS-7"} {
+		first, name := SessionName(id)
+		next, nextName := SessionName(id)
+		if name != id || nextName != id || first == next || first == "" {
+			t.Fatalf("vehicle ID %q: names %q %q, sessions %q %q", id, name, nextName, first, next)
+		}
+	}
+}

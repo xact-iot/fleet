@@ -34,6 +34,7 @@ func (t TripRef) Key() string { return t.TripID + "/" + t.ServiceDate + "/" + t.
 
 type Position struct {
 	VehicleID    string   `json:"vehicle_id"`
+	VehicleLabel string   `json:"vehicle_label,omitempty"`
 	Lat          float64  `json:"lat"`
 	Lon          float64  `json:"lon"`
 	Speed        *float64 `json:"speed_mps,omitempty"`
@@ -55,10 +56,11 @@ type StopUpdate struct {
 	Uncertainty    *int   `json:"uncertainty,omitempty"`
 }
 type TripUpdate struct {
-	Trip      TripRef      `json:"trip"`
-	VehicleID string       `json:"vehicle_id,omitempty"`
-	Delay     *int         `json:"delay,omitempty"`
-	Stops     []StopUpdate `json:"stops"`
+	Trip         TripRef      `json:"trip"`
+	VehicleID    string       `json:"vehicle_id,omitempty"`
+	VehicleLabel string       `json:"vehicle_label,omitempty"`
+	Delay        *int         `json:"delay,omitempty"`
+	Stops        []StopUpdate `json:"stops"`
 }
 type Alert struct {
 	ID       string   `json:"id"`

@@ -63,6 +63,7 @@ func TestPhoneLifecycleDeleteRetryAndRecreation(t *testing.T) {
 		t.Fatal(r.Error)
 	}
 	first := app.engine.Tracks["phone/bus1"].DeviceName
+	firstSession := app.engine.Tracks["phone/bus1"].Session
 	if err := app.Publish(ctx, now); err != nil {
 		t.Fatal(err)
 	}
@@ -88,8 +89,8 @@ func TestPhoneLifecycleDeleteRetryAndRecreation(t *testing.T) {
 	if r := app.Accept(ctx, "phone", phoneBatch(now.Add(time.Hour+2*time.Second), .3, "new"), now.Add(time.Hour+2*time.Second)); !r.OK {
 		t.Fatal(r.Error)
 	}
-	if app.engine.Tracks["phone/bus1"].DeviceName == first {
-		t.Fatal("old device name reused")
+	if app.engine.Tracks["phone/bus1"].DeviceName != first || app.engine.Tracks["phone/bus1"].Session == firstSession {
+		t.Fatal("vehicle name must stay stable while the session changes")
 	}
 	if err := app.Publish(ctx, now.Add(time.Hour+2*time.Second)); err != nil {
 		t.Fatal(err)
@@ -323,5 +324,86 @@ func TestTerminalDeadlineWakesPublisherAfterFreshnessExpiry(t *testing.T) {
 	}
 	if !app.lifecycleDue(last.Add(180 * time.Second)) {
 		t.Fatal("stale terminal deadline did not wake publisher")
+	}
+}
+
+type sessionRecordingPublisher struct {
+	recordingPublisher
+	retiredSessions []string
+	publishedGroups []map[string]map[string]any
+}
+
+func (p *sessionRecordingPublisher) DeleteDeviceSession(ctx context.Context, typ, id, session string) error {
+	p.retiredSessions = append(p.retiredSessions, session)
+	return p.recordingPublisher.DeleteDevice(ctx, typ, id)
+}
+func (p *sessionRecordingPublisher) PublishDevice(ctx context.Context, typ, id string, groups map[string]map[string]any) error {
+	raw, _ := json.Marshal(groups)
+	var copied map[string]map[string]any
+	json.Unmarshal(raw, &copied)
+	if typ == busDeviceType {
+		p.publishedGroups = append(p.publishedGroups, copied)
+	}
+	return p.recordingPublisher.PublishDevice(ctx, typ, id, groups)
+}
+
+func TestVehicleNameMigrationAndNewSessionFullSnapshot(t *testing.T) {
+	app, now := lifecycleApp(t)
+	ctx := context.Background()
+	if r := app.Accept(ctx, "phone", phoneBatch(now, .2, "initial"), now); !r.OK {
+		t.Fatal(r.Error)
+	}
+	track := app.engine.Tracks["phone/bus1"]
+	if track.DeviceName != track.VehicleID || track.DeviceName != "bus1" {
+		t.Fatalf("device name is not vehicle_id: %q", track.DeviceName)
+	}
+	originalSession := track.Session
+	previous := app.busSnapshots(now)[0]
+	previous.ID = "bus_bus1_legacy_session"
+	previous.Groups["meta"]["session"] = "legacy_session"
+	raw, _ := json.Marshal(previous)
+	if _, err := app.Store.Exec(ctx, `INSERT INTO device_sync_state(device_type,device_id,desired_json,desired_hash) VALUES(?,?,?,?)`, busDeviceType, previous.ID, string(raw), "old"); err != nil {
+		t.Fatal(err)
+	}
+	pub := &sessionRecordingPublisher{}
+	app.Publisher = pub
+	if err := app.Publish(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.deleted) != 1 || pub.deleted[0] != busDeviceType+"/"+previous.ID || len(pub.retiredSessions) != 1 || pub.retiredSessions[0] != "legacy_session" {
+		t.Fatalf("migration retirement: %v %v", pub.deleted, pub.retiredSessions)
+	}
+	if len(pub.publishedGroups) != 1 || pub.publishedGroups[0]["meta"]["session"] != originalSession {
+		t.Fatal("vehicle_id path did not receive current session")
+	}
+	// Same vehicle and coordinates, but a fresh session: unchanged values must
+	// still be included so the RTDB can hydrate the new trip completely.
+	app.engine.Retire("phone/bus1", "source_removed", now.Add(time.Second))
+	at := now.Add(2 * time.Second)
+	if r := app.Accept(ctx, "phone", phoneBatch(at, .2, "next-session"), at); !r.OK {
+		t.Fatal(r.Error)
+	}
+	if app.engine.Tracks["phone/bus1"].DeviceName != "bus1" || app.engine.Tracks["phone/bus1"].Session == originalSession {
+		t.Fatal("stable name/new session invariant failed")
+	}
+	if err := app.Publish(ctx, at); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.publishedGroups) != 2 {
+		t.Fatal("new session not published")
+	}
+	if _, ok := pub.publishedGroups[1]["meta"]["lat"]; !ok {
+		t.Fatal("new session sent a delta instead of full coordinates")
+	}
+	if len(pub.deleted) != 1 {
+		t.Fatal("trip transition deleted the reusable vehicle path")
+	}
+	app.engine.Retire("phone/bus1", "source_removed", at.Add(time.Second))
+	finalSession := app.engine.Tracks["phone/bus1"].Session
+	if err := app.Publish(ctx, at.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.retiredSessions) != 2 || pub.retiredSessions[1] != finalSession {
+		t.Fatalf("retirement did not carry current session: %v", pub.retiredSessions)
 	}
 }

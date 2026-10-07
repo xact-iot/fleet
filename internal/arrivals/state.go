@@ -2,8 +2,10 @@ package arrivals
 
 import "maps"
 
-// CloneState is a rollback snapshot for atomically journaling a batch and its
-// completion decisions. Input positions and geometry caches are immutable.
+// CloneState copies mutable state for rollback and snapshot publication.
+// Callers must synchronize cloning with writes to the engine. The dataset,
+// input payloads, and cached geometry slices are immutable and shared, but
+// geometry cache maps must be copied because they are populated lazily.
 func (e *Engine) CloneState() *Engine {
 	copy := *e
 	copy.Tracks = make(map[string]*Track, len(e.Tracks))
@@ -22,5 +24,8 @@ func (e *Engine) CloneState() *Engine {
 	copy.Estimates = maps.Clone(e.Estimates)
 	copy.Updates = maps.Clone(e.Updates)
 	copy.Alerts = maps.Clone(e.Alerts)
+	copy.SourceMaxAges = maps.Clone(e.SourceMaxAges)
+	copy.shapeDistances = maps.Clone(e.shapeDistances)
+	copy.stopProgress = maps.Clone(e.stopProgress)
 	return &copy
 }

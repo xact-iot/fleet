@@ -94,7 +94,6 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 		}
 		groups := map[string]map[string]any{"meta": {"lat": st.Lat, "lon": st.Lon, "name": label, "agency_name": agency, "stop_id": stop, "stop_code": st.Code, "online": true}, "status": {"active": false, "message": "No arrivals in the next 2 hours"}}
 		var fragment strings.Builder
-		fmt.Fprintf(&fragment, `<section style="font:inherit;color:inherit;padding:8px"><strong>%s</strong><table style="width:100%%;border-collapse:collapse"><tbody>`, html.EscapeString(name))
 		active := []int{}
 		real := false
 		sort.Slice(indices, func(i, j int) bool { return a.slots[indices[i]].Number < a.slots[indices[j]].Number })
@@ -112,7 +111,6 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 			arr := boards[stop][slot.RouteID]
 			if slot.Active {
 				active = append(active, slot.Number)
-				fmt.Fprintf(&fragment, `<tr><th style="text-align:left;padding:4px">%s</th><td>`, html.EscapeString(routeName))
 			}
 			for n := 1; n <= 3; n++ {
 				prefix := fmt.Sprintf("arrival%d_", n)
@@ -144,34 +142,18 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 					fmt.Fprintf(&fragment, `<div>%s <small>%s · %s</small></div>`, when, html.EscapeString(v.Destination), html.EscapeString(v.Source))
 				}
 			}
-			if slot.Active {
-				if len(arr) == 0 {
-					fragment.WriteString("No upcoming arrivals")
-				}
-				if alert := e.AlertText(stop, slot.RouteID, now); alert != "" {
-					fmt.Fprintf(&fragment, "<div>%s</div>", html.EscapeString(alert))
-				}
-				fragment.WriteString("</td></tr>")
-			}
 			groups[fmt.Sprintf("route%d", slot.Number)] = g
 		}
-		fragment.WriteString("</tbody></table>")
-		for _, feed := range a.Feeds {
-			if feed.ID == "translink" {
-				fragment.WriteString(`<p style="font-size:.75em;opacity:.7">Route and arrival data used in this product or service is provided by permission of TransLink. TransLink assumes no responsibility for the accuracy or currency of the Data used in this product or service.</p>`)
-				break
-			}
+		arrivalsHTML := ""
+		if fragment.Len() > 0 {
+			arrivalsHTML = `<section style="font:inherit;color:inherit;padding:8px">` + fragment.String() + "</section>"
 		}
-		if len(active) == 0 {
-			fragment.WriteString("<p>Stop inactive</p>")
-		}
-		fragment.WriteString("</section>")
 		groups["status"]["active"] = len(active) > 0
 		groups["status"]["eta_precision_minutes"] = 5
 		groups["status"]["active_route_slots"] = joinInts(active)
 		groups["status"]["realtime_available"] = real
 		groups["status"]["stale"] = !real
-		groups["display"] = map[string]any{"arrivals_html": fragment.String()}
+		groups["display"] = map[string]any{"arrivals_html": arrivalsHTML}
 		out = append(out, snapshot{stopDeviceType, stopDeviceID(st), groups})
 	}
 	return append(out, a.busSnapshots(now)...)
@@ -205,6 +187,7 @@ func (a *App) busSnapshots(now time.Time) []snapshot {
 			continue
 		}
 		groups["meta"]["vehicle_id"] = p.VehicleID
+		groups["meta"]["vehicle_label"] = p.VehicleLabel
 		groups["meta"]["session"] = track.Session
 		status := groups["status"]
 		status["active"] = true
@@ -362,7 +345,7 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 				v.Groups["meta"]["online"] = v.Type == stopDeviceType
 				v.Groups["status"]["active"] = false
 				v.Groups["status"]["stale"] = true
-				v.Groups["display"] = map[string]any{"arrivals_html": "<p>Inactive</p>"}
+				v.Groups["display"] = map[string]any{"arrivals_html": ""}
 				for name, g := range v.Groups {
 					if strings.HasPrefix(name, "route") {
 						g["active"] = false
@@ -384,7 +367,7 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 	progress.count(snapshots)
 	var first error
 	for _, id := range deletions {
-		if err := a.Publisher.DeleteDevice(ctx, busDeviceType, id); err != nil {
+		if err := a.deleteBusDevice(ctx, id); err != nil {
 			a.mu.Lock()
 			a.engine.Counts["publish_failures"]++
 			a.mu.Unlock()
@@ -436,7 +419,8 @@ func (a *App) publishSnapshot(ctx context.Context, v snapshot, now time.Time, st
 		return true, nil
 	}
 	groups := v.Groups
-	if !refresh && ack == previousHash && previousOK {
+	newSession := v.Type == busDeviceType && previousOK && previous.Groups["meta"]["session"] != v.Groups["meta"]["session"]
+	if !refresh && ack == previousHash && previousOK && !newSession {
 		groups = changedSnapshotGroups(previous, v)
 	}
 	if v.Type == busDeviceType {
@@ -509,7 +493,7 @@ func (a *App) publishLiveBuses(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for _, id := range retired {
-		if err = a.Publisher.DeleteDevice(ctx, busDeviceType, id); err != nil {
+		if err = a.deleteBusDevice(ctx, id); err != nil {
 			return err
 		}
 		if _, err = a.Store.Exec(ctx, `DELETE FROM device_sync_state WHERE device_type=? AND device_id=?`, busDeviceType, id); err != nil {
@@ -522,4 +506,24 @@ func (a *App) publishLiveBuses(ctx context.Context, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+// Read the session from the durable sync row, not the current engine track:
+// a retry may concern an older session or a pre-migration device name.
+func (a *App) deleteBusDevice(ctx context.Context, id string) error {
+	if publisher, ok := a.Publisher.(interface {
+		DeleteDeviceSession(context.Context, string, string, string) error
+	}); ok {
+		var raw string
+		if err := a.Store.DB.QueryRowContext(ctx, a.Store.Query(`SELECT desired_json FROM device_sync_state WHERE device_type=? AND device_id=?`), busDeviceType, id).Scan(&raw); err != nil {
+			return err
+		}
+		var previous snapshot
+		if err := json.Unmarshal([]byte(raw), &previous); err != nil {
+			return err
+		}
+		session, _ := previous.Groups["meta"]["session"].(string)
+		return publisher.DeleteDeviceSession(ctx, busDeviceType, id, session)
+	}
+	return a.Publisher.DeleteDevice(ctx, busDeviceType, id)
 }

@@ -112,7 +112,7 @@ func Normalize(raw []byte, source, stream string) ([]businput.Batch, error) {
 					}
 					id = "trip:" + ref.Key()
 				}
-				position := &businput.Position{VehicleID: id, Lat: float64(p.Position.GetLatitude()), Lon: float64(p.Position.GetLongitude()), Trip: ref, Status: p.GetCurrentStatus().String()}
+				position := &businput.Position{VehicleID: id, VehicleLabel: p.GetVehicle().GetLabel(), Lat: float64(p.Position.GetLatitude()), Lon: float64(p.Position.GetLongitude()), Trip: ref, Status: p.GetCurrentStatus().String()}
 				if p.Position.Speed != nil {
 					x := float64(p.Position.GetSpeed())
 					position.Speed = &x
@@ -137,7 +137,7 @@ func Normalize(raw []byte, source, stream string) ([]businput.Batch, error) {
 			}
 			if !v.Deleted {
 				p := entity.TripUpdate
-				u := &businput.TripUpdate{Trip: trip(p.Trip), VehicleID: p.GetVehicle().GetId()}
+				u := &businput.TripUpdate{Trip: trip(p.Trip), VehicleID: p.GetVehicle().GetId(), VehicleLabel: p.GetVehicle().GetLabel()}
 				if p.Timestamp != nil {
 					v.ObservedAt = time.Unix(int64(p.GetTimestamp()), 0).UTC()
 				}
