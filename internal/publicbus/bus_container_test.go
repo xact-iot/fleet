@@ -38,6 +38,7 @@ func TestVehiclesPublishBelowBusesAndIgnoreOldRootDevices(t *testing.T) {
 	if _, err = app.Store.Exec(ctx, `INSERT INTO device_sync_state(device_type,device_id,desired_json,desired_hash) VALUES(?,?,?,?)`, old.Type, id, string(raw), "old"); err != nil {
 		t.Fatal(err)
 	}
+	app.runtime.set(syncKey{old.Type, id}, syncRecord{desired: string(raw), hash: "old"})
 	publisher := &recordingPublisher{}
 	app.Publisher = publisher
 	if err = app.Publish(ctx, now); err != nil {

@@ -13,24 +13,28 @@ import (
 )
 
 type Estimate struct {
-	Trip       businput.TripRef
-	Delay      int
-	Passed     int
-	ObservedAt time.Time
-	Progress   float64
-	Source     string
-	Confidence string
+	Trip         businput.TripRef
+	VehicleID    string
+	VehicleLabel string
+	Delay        int
+	Passed       int
+	ObservedAt   time.Time
+	Progress     float64
+	Source       string
+	Confidence   string
 }
 type Arrival struct {
-	TripID      string    `json:"trip_id"`
-	Sequence    int       `json:"stop_sequence"`
-	At          time.Time `json:"at"`
-	Minutes     int       `json:"minutes"`
-	Destination string    `json:"destination"`
-	Source      string    `json:"source"`
-	Delay       int       `json:"delay_seconds"`
-	Confidence  string    `json:"confidence"`
-	ObservedAt  time.Time `json:"observed_at,omitempty"`
+	TripID       string    `json:"trip_id"`
+	VehicleID    string    `json:"vehicle_id,omitempty"`
+	VehicleLabel string    `json:"vehicle_label,omitempty"`
+	Sequence     int       `json:"stop_sequence"`
+	At           time.Time `json:"at"`
+	Minutes      int       `json:"minutes"`
+	Destination  string    `json:"destination"`
+	Source       string    `json:"source"`
+	Delay        int       `json:"delay_seconds"`
+	Confidence   string    `json:"confidence"`
+	ObservedAt   time.Time `json:"observed_at,omitempty"`
 }
 type Board map[string]map[string][]Arrival
 type Engine struct {
@@ -232,7 +236,7 @@ func (e *Engine) observe(v businput.Event) {
 		passed = prev.Passed
 	}
 	track.Delay = delay
-	e.Estimates[key] = Estimate{Trip: ref, Delay: delay, Passed: passed, ObservedAt: v.ObservedAt, Progress: progress, Source: v.Source, Confidence: track.Confidence}
+	e.Estimates[key] = Estimate{Trip: ref, VehicleID: p.VehicleID, VehicleLabel: p.VehicleLabel, Delay: delay, Passed: passed, ObservedAt: v.ObservedAt, Progress: progress, Source: v.Source, Confidence: track.Confidence}
 }
 func abs(v int) int {
 	if v < 0 {
@@ -386,6 +390,22 @@ func (e *Engine) Boards(now time.Time, enabled func(string, string) bool) Board 
 			byDate[x.ServiceID] = x.Added
 		}
 	}
+	// Keep the bus identity available for schedule fallback while its trip
+	// remains active, even when GPS quality cannot support an estimate.
+	vehicleByTrip := map[string]businput.Event{}
+	for key, v := range e.Vehicles {
+		track := e.Tracks[key]
+		if v.Position == nil || track == nil || !track.Active() {
+			continue
+		}
+		ref, _, valid := NormalizeTrip(d, v.Position.Trip)
+		if !valid {
+			continue
+		}
+		if prior, ok := vehicleByTrip[ref.Key()]; !ok || v.ObservedAt.After(prior.ObservedAt) {
+			vehicleByTrip[ref.Key()] = v
+		}
+	}
 	estimateByTripDate := map[string]Estimate{}
 	for _, v := range e.Estimates {
 		key := v.Trip.TripID + "/" + v.Trip.ServiceDate
@@ -444,6 +464,15 @@ func (e *Engine) Boards(now time.Time, enabled func(string, string) bool) Board 
 					update, hasUpdate = updateByTripDate[id+"/"+date]
 				}
 				freshUpdate := hasUpdate && now.Sub(update.ObservedAt) <= e.Age(update.Source)
+				vehicleID, vehicleLabel := "", ""
+				if v, ok := vehicleByTrip[ref.Key()]; ok {
+					vehicleID, vehicleLabel = v.Position.VehicleID, v.Position.VehicleLabel
+				} else if freshUpdate {
+					vehicleID, vehicleLabel = update.Update.VehicleID, update.Update.VehicleLabel
+				}
+				if freshEstimate {
+					vehicleID, vehicleLabel = estimate.VehicleID, estimate.VehicleLabel
+				}
 				if !freshEstimate && !freshUpdate {
 					first := base.Add(time.Duration(times[0]+offset) * time.Second)
 					last := base.Add(time.Duration(times[len(times)-1]+offset) * time.Second)
@@ -544,7 +573,11 @@ func (e *Engine) Boards(now time.Time, enabled func(string, string) bool) Board 
 					if out[st.StopID] == nil {
 						out[st.StopID] = map[string][]Arrival{}
 					}
-					out[st.StopID][t.RouteID] = append(out[st.StopID][t.RouteID], Arrival{TripID: fmt.Sprintf("%s/%s/%s", id, date, ref.StartTime), Sequence: st.Sequence, At: at, Minutes: mins, Destination: head, Source: source, Delay: int(at.Sub(scheduled).Seconds()), Confidence: func() string {
+					arrivalVehicleID, arrivalVehicleLabel := vehicleID, vehicleLabel
+					if source == "realtime" && (update.Update.VehicleID != "" || update.Update.VehicleLabel != "") {
+						arrivalVehicleID, arrivalVehicleLabel = update.Update.VehicleID, update.Update.VehicleLabel
+					}
+					out[st.StopID][t.RouteID] = append(out[st.StopID][t.RouteID], Arrival{TripID: fmt.Sprintf("%s/%s/%s", id, date, ref.StartTime), VehicleID: arrivalVehicleID, VehicleLabel: arrivalVehicleLabel, Sequence: st.Sequence, At: at, Minutes: mins, Destination: head, Source: source, Delay: int(at.Sub(scheduled).Seconds()), Confidence: func() string {
 						if source == "estimated" {
 							return estimate.Confidence
 						}

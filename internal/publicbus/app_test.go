@@ -30,7 +30,7 @@ func testApp(t *testing.T, env string) *App {
 	t.Cleanup(app.Close)
 	return app
 }
-func TestRejectedSnapshotConflictIsNotJournaled(t *testing.T) {
+func TestRejectedSnapshotConflictDoesNotEnterMemoryInbox(t *testing.T) {
 	app := testApp(t, "demo")
 	ctx := context.Background()
 	if err := app.Bootstrap(ctx, Bootstrap{Sources: []Source{{ID: "translink", Kind: "translink", Purpose: "demo", Enabled: true, MaxAgeSeconds: 90}}}); err != nil {
@@ -48,12 +48,12 @@ func TestRejectedSnapshotConflictIsNotJournaled(t *testing.T) {
 	if r := send("conflict", 3); r.OK || r.Error == "" {
 		t.Fatalf("conflicting chunk accepted: %#v", r)
 	}
-	var count int
-	if err := app.Store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM telemetry_inbox").Scan(&count); err != nil {
-		t.Fatal(err)
+	if len(app.inbox.entries) != 1 {
+		t.Fatalf("rejected chunk retained: %d identities", len(app.inbox.entries))
 	}
-	if count != 1 {
-		t.Fatalf("rejected chunk persisted: %d rows", count)
+	var count int
+	if err := app.Store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM telemetry_inbox").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("runtime wrote durable inbox: %d %v", count, err)
 	}
 	if r := send("first", 2); !r.OK {
 		t.Fatalf("idempotent retry failed: %s", r.Error)

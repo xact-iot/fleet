@@ -162,7 +162,9 @@ func (a *App) read(ctx context.Context, op string, raw json.RawMessage, state bu
 		for _, track := range sortedValues(a.engine.Tracks) {
 			tracks = append(tracks, *track)
 		}
-		return map[string]any{"lifecycle": tracks, "lifecycle_counts": maps.Clone(a.engine.Counts), "lifecycle_policy": a.engine.Policy, "service_date": serviceDate, "state": state, "datasets": datasets, "jobs": jobs, "sources": sortedValues(a.sources), "reporters": reporters, "assignments": sortedValues(a.assignments), "feeds": a.Feeds, "environment": a.Environment, "last_seen": maps.Clone(a.lastSeen), "active": a.engine.Dataset != nil}, nil
+		runtime := a.runtime.stats()
+		runtime["input_identities"] = len(a.inbox.entries)
+		return map[string]any{"runtime": runtime, "lifecycle": tracks, "lifecycle_counts": maps.Clone(a.engine.Counts), "lifecycle_policy": a.engine.Policy, "service_date": serviceDate, "state": state, "datasets": datasets, "jobs": jobs, "sources": sortedValues(a.sources), "reporters": reporters, "assignments": sortedValues(a.assignments), "feeds": a.Feeds, "environment": a.Environment, "last_seen": maps.Clone(a.lastSeen), "active": a.engine.Dataset != nil}, nil
 	}
 	if op == "list_archives" {
 		files, e := os.ReadDir(a.ImportDir)

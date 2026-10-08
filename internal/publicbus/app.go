@@ -55,6 +55,12 @@ type App struct {
 	syncNeeded                            chan struct{}
 	savedCompletions                      map[string]bool
 	recordedOutcomes                      map[string]string
+	runtime                               *runtimeState
+	inbox                                 memoryInbox
+	persistenceDone                       chan struct{}
+	closeOnce                             sync.Once
+	workerMu                              sync.Mutex
+	closing                               bool
 }
 type assembly struct {
 	At      time.Time
@@ -74,17 +80,49 @@ func New(ctx context.Context, store *busconfig.Store, tenant, scope, env string)
 	}
 	c, cancel := context.WithCancel(ctx)
 	a := &App{Store: store, Tenant: tenant, Scope: scope, Environment: env, assemblies: map[string]*assembly{}, streamTimes: map[string]time.Time{}, lastSeen: map[string]time.Time{}, syncNeeded: make(chan struct{}, 1), savedCompletions: map[string]bool{}, recordedOutcomes: map[string]string{}, ctx: c, cancel: cancel}
+	if e := a.loadRuntime(ctx); e != nil {
+		cancel()
+		return nil, e
+	}
 	if e := a.Reload(ctx); e != nil {
 		cancel()
 		return nil, e
 	}
 	_, e := store.Exec(ctx, `UPDATE import_job SET status='interrupted',error='Application restarted; start a new import' WHERE status IN ('queued','running')`)
 	if e != nil {
+		cancel()
 		return nil, e
 	}
+	a.persistenceDone = make(chan struct{})
+	go a.runPersistence()
 	return a, nil
 }
-func (a *App) Close() { a.cancel(); a.worker.Wait() }
+func (a *App) Close() {
+	a.closeOnce.Do(func() {
+		a.workerMu.Lock()
+		a.closing = true
+		a.workerMu.Unlock()
+		a.cancel()
+		a.worker.Wait()
+		<-a.persistenceDone
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.flushRuntime(ctx); err != nil {
+			log.Printf("shutdown checkpoint: %v", err)
+		}
+	})
+}
+
+// Prevent new callbacks from racing the shutdown wait.
+func (a *App) beginWork() bool {
+	a.workerMu.Lock()
+	defer a.workerMu.Unlock()
+	if a.closing {
+		return false
+	}
+	a.worker.Add(1)
+	return true
+}
 func (a *App) Bootstrap(ctx context.Context, b Bootstrap) error {
 	for _, f := range b.Feeds {
 		if e := validateFeed(f); e != nil {
@@ -276,10 +314,19 @@ func enabled(routes, stops map[string]Override, stop, route string) bool {
 func (a *App) Connect(nc *nats.Conn) error {
 	a.NATS = nc
 	prefix := "xact.app.v1." + a.Tenant + ".public_bus." + a.Scope
-	if _, e := nc.Subscribe(prefix+".request.*", func(m *nats.Msg) { a.worker.Add(1); go func() { defer a.worker.Done(); a.configMessage(m) }() }); e != nil {
+	if _, e := nc.Subscribe(prefix+".request.*", func(m *nats.Msg) {
+		if !a.beginWork() {
+			return
+		}
+		go func() { defer a.worker.Done(); a.configMessage(m) }()
+	}); e != nil {
 		return e
 	}
 	if _, e := nc.Subscribe(prefix+".ingest.*", func(m *nats.Msg) {
+		if !a.beginWork() {
+			return
+		}
+		defer a.worker.Done()
 		started := time.Now()
 		deadline, err := inputRequestDeadline(m, started)
 		if err != nil {
@@ -342,7 +389,6 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 		}
 	}
 	events := map[string][]byte{}
-	observed := now
 	for _, v := range b.Events {
 		if v.Source != source {
 			return fail(errors.New("source mismatch"))
@@ -358,9 +404,6 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 		}
 		item, _ := json.Marshal(v)
 		events[v.ID] = item
-		if v.ObservedAt.Before(observed) {
-			observed = v.ObservedAt
-		}
 	}
 	canonical, _ := json.Marshal(b)
 	a.mu.Lock()
@@ -368,62 +411,51 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 		a.mu.Unlock()
 		return fail(e)
 	}
-	var rollback *arrivals.Engine
-	var priorAssemblies map[string]*assembly
-	var priorStreamTimes map[string]time.Time
-	duplicate, fresh, e := a.Store.JournalBatch(ctx, source, b.ID, observed, canonical, events, func(tx *sql.Tx, newEvents map[string]bool) error {
-		rollback = a.engine.CloneState()
-		priorStreamTimes = maps.Clone(a.streamTimes)
-		priorAssemblies = map[string]*assembly{}
+	if err := ctx.Err(); err != nil {
+		a.mu.Unlock()
+		return fail(err)
+	}
+	duplicate, fresh, e := a.inbox.check(source, b.ID, canonical, events, now)
+	if e != nil {
+		a.mu.Unlock()
+		return fail(e)
+	}
+	if !duplicate {
+		rollback := a.engine.CloneState()
+		priorStreamTimes := maps.Clone(a.streamTimes)
+		priorAssemblies := map[string]*assembly{}
 		for key, part := range a.assemblies {
 			copy := *part
 			copy.Parts = maps.Clone(part.Parts)
 			copy.Fresh = maps.Clone(part.Fresh)
 			priorAssemblies[key] = &copy
 		}
-		if err := a.applyLocked(src, b, now, newEvents); err != nil {
-			return err
+		e = a.applyLocked(src, b, now, fresh)
+		if e == nil {
+			e = a.advanceLocked(ctx, now)
 		}
-		for _, event := range b.Events {
-			if newEvents[event.ID] && event.Type == "vehicle_observation" {
-				if err := a.Store.RecordTx(ctx, tx, source+"/"+event.ID, source, src.Purpose, "position", event.ObservedAt, event); err != nil {
-					return err
-				}
-			}
-		}
-		outcomes := append([]*arrivals.Track{}, a.engine.Outcomes...)
-		for _, t := range a.engine.Tracks {
-			outcomes = append(outcomes, t)
-		}
-		for _, t := range outcomes {
-			if t.State == "completed" {
-				id := t.DatasetID + "/" + t.Trip.Key()
-				if err := a.Store.SetValue(ctx, tx, "trip_completion", id, completion{t.DatasetID, t.Trip, t.ChangedAt}); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	if e != nil {
-		if rollback != nil {
+		if e != nil {
 			a.engine = rollback
 			a.assemblies = priorAssemblies
 			a.streamTimes = priorStreamTimes
+			a.mu.Unlock()
+			return fail(e)
 		}
-		a.mu.Unlock()
-		return fail(e)
-	}
-	if duplicate {
-		a.engine.Counts["duplicate_batches"]++
-	} else {
+		a.inbox.remember(source, b.ID, canonical, events, now)
+		for _, event := range b.Events {
+			if fresh[event.ID] && event.Type == "vehicle_observation" {
+				a.queueHistory(source+"/"+event.ID, source, src.Purpose, "position", event.ObservedAt, event)
+			}
+		}
 		a.lastSeen[source] = now
+	} else {
+		a.engine.Counts["duplicate_batches"]++
+		if e = a.advanceLocked(ctx, now); e != nil {
+			a.mu.Unlock()
+			return fail(e)
+		}
 	}
-	e = a.advanceLocked(ctx, now)
 	a.mu.Unlock()
-	if e != nil {
-		return fail(e)
-	}
 	if !duplicate {
 		select {
 		case a.syncNeeded <- struct{}{}:
@@ -442,7 +474,7 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 }
 
 // validateSnapshotLocked makes every fallible assembly check before the batch is
-// durably acknowledged. Accept holds the same mutex through journal and apply.
+// acknowledged. Accept holds the same mutex through identity checking and apply.
 func (a *App) validateSnapshotLocked(src Source, b businput.Batch, now time.Time) error {
 	snap := b.Snapshot
 	if snap == nil || snap.Timestamp.Before(a.streamTimes[src.ID+"/"+snap.Stream]) {
@@ -548,10 +580,12 @@ func (a *App) applyLocked(src Source, b businput.Batch, now time.Time, fresh map
 	return nil
 }
 func (a *App) Run(ctx context.Context) {
+	if !a.beginWork() {
+		return
+	}
+	defer a.worker.Done()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	clean := time.NewTicker(time.Hour)
-	defer clean.Stop()
 	lastPublish := time.Now()
 	if err := a.publish(ctx, lastPublish, true); err != nil {
 		log.Printf("XACT synchronization: %v", err)
@@ -561,6 +595,8 @@ func (a *App) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-a.ctx.Done():
 			return
 		case <-a.syncNeeded:
 			dirty = true
@@ -574,10 +610,6 @@ func (a *App) Run(ctx context.Context) {
 			}
 			lastMinute = minute
 			dirty = false
-		case now := <-clean.C:
-			if err := a.Store.Cleanup(ctx, now); err != nil {
-				log.Printf("retention cleanup: %v", err)
-			}
 		}
 	}
 }

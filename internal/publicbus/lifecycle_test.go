@@ -190,7 +190,7 @@ func TestAssignmentsRequireUniqueTripInstanceAndCanonicalRoute(t *testing.T) {
 	}
 }
 
-func TestDuplicateEventInNewBatchDoesNotActivateAfterRestart(t *testing.T) {
+func TestRestartMayReacceptRecentEventButInProcessRetryIsDuplicate(t *testing.T) {
 	app, now := lifecycleApp(t)
 	ctx := context.Background()
 	raw := phoneBatch(now, .2, "first")
@@ -206,14 +206,17 @@ func TestDuplicateEventInNewBatchDoesNotActivateAfterRestart(t *testing.T) {
 	json.Unmarshal(raw, &b)
 	b.ID = "different-batch"
 	raw, _ = json.Marshal(b)
-	if r := restarted.Accept(ctx, "phone", raw, now.Add(10*time.Second)); !r.OK || r.Results[0].Status != "duplicate" {
-		t.Fatalf("dedup reply: %#v", r)
+	if r := restarted.Accept(ctx, "phone", raw, now.Add(10*time.Second)); !r.OK || r.Results[0].Status != "accepted" {
+		t.Fatalf("restart acceptance: %#v", r)
 	}
-	if len(restarted.engine.Vehicles) != 0 {
-		t.Fatal("duplicate event recreated dynamic state after restart")
+	if len(restarted.engine.Vehicles) != 1 {
+		t.Fatal("restart did not rebuild live state from recent feed")
+	}
+	if r := restarted.Accept(ctx, "phone", raw, now.Add(11*time.Second)); !r.OK || r.Results[0].Status != "duplicate" {
+		t.Fatalf("in-process retry: %#v", r)
 	}
 }
-func TestCompletionAndJournalRollbackTogether(t *testing.T) {
+func TestCompletionFailureRollsBackMemoryAndRemainsRetryable(t *testing.T) {
 	app, now := lifecycleApp(t)
 	ctx := context.Background()
 	for i, f := range []float64{.1, .3, .7, 1, 1, 1} {
@@ -365,6 +368,7 @@ func TestVehicleNameMigrationAndNewSessionFullSnapshot(t *testing.T) {
 	if _, err := app.Store.Exec(ctx, `INSERT INTO device_sync_state(device_type,device_id,desired_json,desired_hash) VALUES(?,?,?,?)`, busDeviceType, previous.ID, string(raw), "old"); err != nil {
 		t.Fatal(err)
 	}
+	app.runtime.set(syncKey{busDeviceType, previous.ID}, syncRecord{desired: string(raw), hash: "old"})
 	pub := &sessionRecordingPublisher{}
 	app.Publisher = pub
 	if err := app.Publish(ctx, now); err != nil {

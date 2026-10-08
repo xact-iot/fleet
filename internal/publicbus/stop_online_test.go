@@ -43,6 +43,7 @@ func TestInactiveStopRemainsOnlineAndStartupRefreshesHeartbeat(t *testing.T) {
 	if _, err = store.Exec(ctx, `INSERT INTO device_sync_state(device_type,device_id,desired_json,desired_hash) VALUES(?,?,?,?)`, prior.Type, prior.ID, string(raw), "old"); err != nil {
 		t.Fatal(err)
 	}
+	app.runtime.set(syncKey{prior.Type, prior.ID}, syncRecord{desired: string(raw), hash: "old"})
 	publisher := &stopHeartbeatPublisher{}
 	app.Publisher = publisher
 	now := time.Now()

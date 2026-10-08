@@ -103,6 +103,7 @@ func TestRoutesAndStopsBuildFromActiveDatasetAndReloadOverrides(t *testing.T) {
 		if _, err := store.Exec(ctx, `INSERT INTO device_sync_state(device_type,device_id,desired_json,desired_hash) VALUES(?,?,?,?)`, item.Type, item.ID, string(raw), "legacy"); err != nil {
 			t.Fatal(err)
 		}
+		app.runtime.set(syncKey{item.Type, item.ID}, syncRecord{desired: string(raw), hash: "legacy"})
 	}
 	publisher := &recordingPublisher{}
 	app.Publisher = publisher
@@ -170,6 +171,9 @@ func TestRoutesAndStopsBuildFromActiveDatasetAndReloadOverrides(t *testing.T) {
 	}
 	assertSnapshots("", 1)
 	if err := app.Publish(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.flushRuntime(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var raw string

@@ -131,27 +131,16 @@ func stopAgencyNames(d *gtfs.Dataset) map[string]string {
 // width zero, so a later activation can still determine that previous length.
 func (a *App) padRouteCoordinates(ctx context.Context, routes []snapshot) error {
 	lengths := map[string]int{}
-	rows, err := a.Store.DB.QueryContext(ctx, `SELECT device_id,desired_json FROM device_sync_state WHERE device_type='PUBLIC_BUS.PUBLIC_BUS_ROUTE'`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id, raw string
-		if err = rows.Scan(&id, &raw); err != nil {
-			rows.Close()
-			return err
+	for key, record := range a.runtime.records() {
+		if key.typ != routeDeviceType {
+			continue
 		}
 		var previous snapshot
-		if json.Unmarshal([]byte(raw), &previous) == nil {
+		if json.Unmarshal([]byte(record.desired), &previous) == nil {
 			if coordinates, ok := previous.Groups["route"]["coordinates"].([]any); ok {
-				lengths[id] = len(coordinates)
+				lengths[key.id] = len(coordinates)
 			}
 		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
 	}
 	for _, route := range routes {
 		coordinates := route.Groups["route"]["coordinates"].([]float64)

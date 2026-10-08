@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"fleet-tracking/internal/arrivals"
 	"fleet-tracking/internal/businput"
 )
 
@@ -44,6 +45,7 @@ func (a *App) Snapshots(now time.Time) []snapshot {
 		routeOverrides: maps.Clone(a.routeOverrides), stopOverrides: maps.Clone(a.stopOverrides),
 		manualStops: maps.Clone(a.manualStops), manualRoutes: maps.Clone(a.manualRoutes),
 		stopAgencies: maps.Clone(a.stopAgencies), sources: maps.Clone(a.sources),
+		assignments: maps.Clone(a.assignments), reporters: maps.Clone(a.reporters),
 	}
 	a.mu.Unlock()
 	return input.buildSnapshots(now)
@@ -64,6 +66,22 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 	boards := e.Boards(now, func(s, r string) bool {
 		return enabled(a.routeOverrides, a.stopOverrides, s, r) && manualEnabled(a.manualStops, a.manualRoutes, s, r)
 	})
+	assignedBuses := map[string]string{}
+	for _, assignment := range a.assignments {
+		reporter, ok := a.reporters[assignment.ReporterID]
+		if !ok || !reporter.Enabled || !a.sources[reporter.SourceID].Enabled || reporter.VehicleID != assignment.VehicleID || now.Before(assignment.ValidFrom) || !now.Before(assignment.ValidTo) {
+			continue
+		}
+		ref, _, valid := arrivals.NormalizeTrip(d, assignment.Trip)
+		if valid {
+			// Omit ambiguous assignments rather than name the wrong bus.
+			if prior, exists := assignedBuses[ref.Key()]; exists && prior != assignment.VehicleID {
+				assignedBuses[ref.Key()] = ""
+			} else if !exists {
+				assignedBuses[ref.Key()] = assignment.VehicleID
+			}
+		}
+	}
 	byStop := map[string][]int{}
 	for i, v := range a.slots {
 		byStop[v.StopID] = append(byStop[v.StopID], i)
@@ -139,7 +157,18 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 					}
 					real = real || v.Source != "scheduled"
 					when := v.At.In(zone).Format("15:04")
-					fmt.Fprintf(&fragment, `<div>%s <small>%s · %s</small></div>`, when, html.EscapeString(v.Destination), html.EscapeString(v.Source))
+					busName := strings.TrimSpace(v.VehicleLabel)
+					if busName == "" {
+						busName = v.VehicleID
+					}
+					if busName == "" && v.Source == "scheduled" {
+						busName = assignedBuses[v.TripID]
+					}
+					busText := ""
+					if busName != "" {
+						busText = " · " + html.EscapeString(busName)
+					}
+					fmt.Fprintf(&fragment, `<div>%s <small>%s · %s%s</small></div>`, when, html.EscapeString(v.Destination), html.EscapeString(v.Source), busText)
 				}
 			}
 			groups[fmt.Sprintf("route%d", slot.Number)] = g
@@ -312,19 +341,9 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 		present[v.Type+"/"+v.ID] = true
 	}
 	var deletions []string
-	// Absent bus sync rows are a durable deletion queue; never retire them by upsert.
-	rows, e := a.Store.DB.QueryContext(ctx, `SELECT device_type,device_id,desired_json FROM device_sync_state`)
-	if e != nil {
-		return e
-	}
-	for rows.Next() {
-		var typ, id, raw string
-		if e = rows.Scan(&typ, &id, &raw); e != nil {
-			rows.Close()
-			return e
-		}
-		// Legacy vehicle, route and stop paths must never reach ingest, even for
-		// retirement: ingest would recreate containers removed from XACT.
+	// Cached absent bus records remain a deletion queue until XACT acknowledges.
+	for key, record := range a.runtime.records() {
+		typ, id, raw := key.typ, key.id, record.desired
 		if typ == "PUBLIC_BUS" || typ == "PUBLIC_BUS_ROUTE" || typ == "PUBLIC_BUS_STOP" {
 			continue
 		}
@@ -341,7 +360,6 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 					snapshots = append(snapshots, v)
 					continue
 				}
-				// A stop can be inactive while its data is still maintained by this app.
 				v.Groups["meta"]["online"] = v.Type == stopDeviceType
 				v.Groups["status"]["active"] = false
 				v.Groups["status"]["stale"] = true
@@ -359,11 +377,6 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 			}
 		}
 	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return e
-	}
 	progress.count(snapshots)
 	var first error
 	for _, id := range deletions {
@@ -371,15 +384,16 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 			a.mu.Lock()
 			a.engine.Counts["publish_failures"]++
 			a.mu.Unlock()
-			a.Store.Exec(ctx, `UPDATE device_sync_state SET last_error=? WHERE device_type=? AND device_id=?`, err.Error(), busDeviceType, id)
+			key := syncKey{busDeviceType, id}
+			record, _ := a.runtime.get(key)
+			record.lastError = err.Error()
+			a.runtime.set(key, record)
 			if first == nil {
 				first = err
 			}
 			continue
 		}
-		if _, err := a.Store.Exec(ctx, `DELETE FROM device_sync_state WHERE device_type=? AND device_id=?`, busDeviceType, id); err != nil {
-			return err
-		}
+		a.runtime.remove(syncKey{busDeviceType, id})
 	}
 	// Bus positions are latency-sensitive; static map devices can take minutes.
 	sort.SliceStable(snapshots, func(i, j int) bool { return snapshots[i].Type == busDeviceType && snapshots[j].Type != busDeviceType })
@@ -404,18 +418,18 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 
 func (a *App) publishSnapshot(ctx context.Context, v snapshot, now time.Time, startup bool) (bool, error) {
 
-	var ack, previousHash, previousJSON string
-	var last int64
-	e := a.Store.DB.QueryRowContext(ctx, a.Store.Query(`SELECT ack_hash,desired_hash,desired_json,last_ack_at_ms FROM device_sync_state WHERE device_type=? AND device_id=?`), v.Type, v.ID).Scan(&ack, &previousHash, &previousJSON, &last)
+	key := syncKey{v.Type, v.ID}
+	record, exists := a.runtime.get(key)
+	ack, previousHash, previousJSON, last := record.ack, record.hash, record.desired, record.at
 	var previous snapshot
-	previousOK := e == nil && json.Unmarshal([]byte(previousJSON), &previous) == nil
+	previousOK := exists && json.Unmarshal([]byte(previousJSON), &previous) == nil
 	if previousOK && ack == previousHash {
 		holdStopCountdowns(previous, &v, now)
 	}
 	raw, _ := json.Marshal(v)
 	hash := businput.Hash(v)
-	refresh := e != nil || now.UnixMilli()-last >= snapshotRefreshAfter(v)
-	if e == nil && ack == hash && !refresh && !(startup && v.Type == stopDeviceType) {
+	refresh := !exists || now.UnixMilli()-last >= snapshotRefreshAfter(v)
+	if exists && ack == hash && !refresh && !(startup && v.Type == stopDeviceType) {
 		return true, nil
 	}
 	groups := v.Groups
@@ -440,20 +454,27 @@ func (a *App) publishSnapshot(ctx context.Context, v snapshot, now time.Time, st
 		}
 		groups["meta"]["online"] = true
 	}
-	if _, e = a.Store.Exec(ctx, `INSERT INTO device_sync_state(device_type,device_id,desired_json,desired_hash) VALUES(?,?,?,?) ON CONFLICT(device_type,device_id) DO UPDATE SET desired_json=excluded.desired_json,desired_hash=excluded.desired_hash`, v.Type, v.ID, string(raw), hash); e != nil {
-		return false, e
+	record.desired, record.hash = string(raw), hash
+	if v.Type == busDeviceType && (!previousOK || newSession) {
+		if err := a.registerBus(ctx, key, record); err != nil {
+			return false, err
+		}
+	} else {
+		a.runtime.set(key, record)
 	}
-	errText := ""
-	if e = a.Publisher.PublishDevice(ctx, v.Type, v.ID, groups); e != nil {
+	err := a.Publisher.PublishDevice(ctx, v.Type, v.ID, groups)
+	if err != nil {
 		a.mu.Lock()
 		a.engine.Counts["publish_failures"]++
 		a.mu.Unlock()
-		errText = e.Error()
-		a.Store.Exec(ctx, `UPDATE device_sync_state SET last_error=? WHERE device_type=? AND device_id=?`, errText, v.Type, v.ID)
+		record.lastError = err.Error()
 	} else {
-		a.Store.Exec(ctx, `UPDATE device_sync_state SET ack_hash=?,last_ack_at_ms=?,last_error='' WHERE device_type=? AND device_id=?`, hash, now.UnixMilli(), v.Type, v.ID)
+		record.ack = hash
+		record.at = now.UnixMilli()
+		record.lastError = ""
 	}
-	return false, e
+	a.runtime.set(key, record)
+	return false, err
 }
 
 // Called by the same serialized publisher between static submissions. It uses
@@ -472,52 +493,37 @@ func (a *App) publishLiveBuses(ctx context.Context, now time.Time) error {
 	for _, v := range snapshots {
 		present[v.ID] = true
 	}
-	rows, err := a.Store.DB.QueryContext(ctx, a.Store.Query(`SELECT device_id FROM device_sync_state WHERE device_type=?`), busDeviceType)
-	if err != nil {
-		return err
-	}
 	var retired []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
+	for key := range a.runtime.records() {
+		if key.typ == busDeviceType && !present[key.id] {
+			retired = append(retired, key.id)
 		}
-		if !present[id] {
-			retired = append(retired, id)
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
 	}
 	for _, id := range retired {
-		if err = a.deleteBusDevice(ctx, id); err != nil {
+		if err := a.deleteBusDevice(ctx, id); err != nil {
 			return err
 		}
-		if _, err = a.Store.Exec(ctx, `DELETE FROM device_sync_state WHERE device_type=? AND device_id=?`, busDeviceType, id); err != nil {
-			return err
-		}
+		a.runtime.remove(syncKey{busDeviceType, id})
 	}
 	for _, v := range snapshots {
-		if _, err = a.publishSnapshot(ctx, v, now, false); err != nil {
+		if _, err := a.publishSnapshot(ctx, v, now, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// Read the session from the durable sync row, not the current engine track:
+// Read the session from the cached sync record, not the current engine track:
 // a retry may concern an older session or a pre-migration device name.
 func (a *App) deleteBusDevice(ctx context.Context, id string) error {
 	if publisher, ok := a.Publisher.(interface {
 		DeleteDeviceSession(context.Context, string, string, string) error
 	}); ok {
-		var raw string
-		if err := a.Store.DB.QueryRowContext(ctx, a.Store.Query(`SELECT desired_json FROM device_sync_state WHERE device_type=? AND device_id=?`), busDeviceType, id).Scan(&raw); err != nil {
-			return err
+		record, ok := a.runtime.get(syncKey{busDeviceType, id})
+		if !ok {
+			return fmt.Errorf("missing bus synchronization state: %s", id)
 		}
+		raw := record.desired
 		var previous snapshot
 		if err := json.Unmarshal([]byte(raw), &previous); err != nil {
 			return err

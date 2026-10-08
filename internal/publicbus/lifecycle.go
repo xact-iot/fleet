@@ -19,7 +19,8 @@ type completion struct {
 	At      time.Time        `json:"at"`
 }
 
-// advanceLocked runs even with no ingest, and records outcomes before RTDB deletion.
+// advanceLocked persists new trip completions before acknowledgment or RTDB deletion.
+// Other lifecycle history is queued for best-effort background writes.
 func (a *App) advanceLocked(ctx context.Context, now time.Time) error {
 	e := a.engine
 	e.Advance(now)
@@ -42,22 +43,41 @@ func (a *App) advanceLocked(ctx context.Context, now time.Time) error {
 	for _, t := range e.Tracks {
 		outcomes = append(outcomes, t)
 	}
+	pending := map[string]completion{}
 	for _, t := range outcomes {
 		if t.State == "completed" && e.Dataset != nil {
 			id := t.DatasetID + "/" + t.Trip.Key()
 			if !a.savedCompletions[id] {
-				raw, _ := json.Marshal(completion{t.DatasetID, t.Trip, t.ChangedAt})
-				if _, err := a.Store.Exec(ctx, `INSERT INTO config_value(kind,id,data) VALUES('trip_completion',?,?) ON CONFLICT(kind,id) DO NOTHING`, id, string(raw)); err != nil {
-					return err
-				}
-				a.savedCompletions[id] = true
+				pending[id] = completion{t.DatasetID, t.Trip, t.ChangedAt}
 			}
 		}
-		outcome := fmt.Sprintf("%s/%s/%s/%d", t.Session, t.State, t.Reason, t.ChangedAt.UnixNano())
-		if a.recordedOutcomes[t.Session] != outcome {
-			if err := a.Store.Record(ctx, "lifecycle/"+outcome, t.Source, a.sources[t.Source].Purpose, "lifecycle", t.ChangedAt, t); err != nil {
+	}
+	if len(pending) > 0 {
+		tx, err := a.Store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		for id, v := range pending {
+			raw, err := json.Marshal(v)
+			if err != nil {
 				return err
 			}
+			if _, err = a.Store.TxExec(ctx, tx, `INSERT INTO config_value(kind,id,data) VALUES('trip_completion',?,?) ON CONFLICT(kind,id) DO NOTHING`, id, string(raw)); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		for id := range pending {
+			a.savedCompletions[id] = true
+		}
+	}
+	for _, t := range outcomes {
+		outcome := fmt.Sprintf("%s/%s/%s/%d", t.Session, t.State, t.Reason, t.ChangedAt.UnixNano())
+		if a.recordedOutcomes[t.Session] != outcome {
+			a.queueHistory("lifecycle/"+outcome, t.Source, a.sources[t.Source].Purpose, "lifecycle", t.ChangedAt, t)
 			a.recordedOutcomes[t.Session] = outcome
 			select {
 			case a.syncNeeded <- struct{}{}:
