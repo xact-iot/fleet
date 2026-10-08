@@ -47,6 +47,10 @@ For a live TransLink demo, run the app with `PUBLIC_BUS_ENVIRONMENT=demo`, confi
 
 In XACT, add Area Map icon layers for `PUBLIC_BUS.PUBLIC_BUS_STOP.*` and `PUBLIC_BUS.*`, and a route layer for `PUBLIC_BUS.PUBLIC_BUS_ROUTE.*`; prefix those patterns with `<zone>.` when `XACT_ZONE` is set. The app builds stops and route paths from the active GTFS dataset in its database at startup and after widget edits. Route and stop labels include the GTFS agency name. Stops use GTFS coordinates and can show `display.arrivals_html` in an HTML Widget at higher zoom. Vehicles use `meta.lat` and `meta.lon`. See the [map setup](docs/public-bus-operations.md#phone-reporters-and-map) for details.
 
+## Android driver app
+
+The Flutter [public bus driver app](mobile/README.md) provides driver identification, bus/route/departure selection, a position and route map, start/end controls, periodic GPS reporting and early/late feedback. Shared mobile components live in `mobile/packages/fleet_mobile` for future minibus and delivery apps. See the mobile guide for enrollment, HTTPS setup, Android builds and offline behavior.
+
 ## Legacy fleet drivers
 
 `legacy-start-driver.sh` is for the older generic fleet and minibus telemetry demos. Pass the driver name explicitly; its default `public-bus` target now points to the current application and does not prepare that application's scoped credentials.

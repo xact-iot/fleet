@@ -82,7 +82,7 @@ func (e *Engine) Retire(key, reason string, now time.Time) {
 		return
 	}
 	t.State = "inactive"
-	if reason == "terminal" || reason == "terminal_stale" {
+	if reason == "terminal" || reason == "terminal_stale" || reason == "driver_completed" {
 		t.State = "completed"
 		e.Completed[t.Trip.Key()] = true
 	}

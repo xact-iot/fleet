@@ -1,0 +1,20 @@
+name: fleet_mobile
+description: Shared transport, durable telemetry, location and map components for fleet apps.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: ^3.12.0
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.6.0
+  geolocator: ^14.1.1
+  flutter_map: ^8.3.2
+  latlong2: ^0.9.1
+  flutter_secure_storage: ^10.3.1
+  path_provider: ^2.1.6
+  uuid: ^4.5.3
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

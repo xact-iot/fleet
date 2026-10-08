@@ -33,6 +33,7 @@ type App struct {
 	ProviderPredictions                   bool
 	Feeds                                 []Feed
 	mu                                    sync.Mutex
+	configMu                              sync.Mutex // Serializes dispatcher and driver assignment mutations.
 	engine                                *arrivals.Engine
 	sources                               map[string]Source
 	reporters                             map[string]Reporter

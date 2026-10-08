@@ -85,6 +85,8 @@ func (a *App) Handle(ctx context.Context, op string, req Request, replySubject s
 	if !session.Permissions[action] {
 		return fail("forbidden", errors.New("permission required: "+action))
 	}
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
 	state, e := a.Store.State(ctx)
 	if e != nil {
 		return fail("unavailable", e)

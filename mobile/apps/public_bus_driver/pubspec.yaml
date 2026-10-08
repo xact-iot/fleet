@@ -1,0 +1,20 @@
+name: public_bus_driver
+description: Simple public bus driver app for Android.
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: ^3.12.0
+dependencies:
+  flutter:
+    sdk: flutter
+  fleet_mobile:
+    path: ../../packages/fleet_mobile
+  geolocator: ^14.1.1
+  latlong2: ^0.9.1
+dev_dependencies:
+  http: ^1.6.0
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true

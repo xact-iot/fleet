@@ -31,18 +31,31 @@ func (a *App) Handler() http.Handler {
 		w.WriteHeader(204)
 	})
 	mux.HandleFunc("POST /api/telemetry", a.mobile)
+	mux.HandleFunc("GET /api/driver/bootstrap", a.driverBootstrap)
+	mux.HandleFunc("GET /api/driver/departures", a.driverDepartures)
+	mux.HandleFunc("GET /api/driver/trip", a.driverTrip)
+	mux.HandleFunc("POST /api/driver/start", a.driverStart)
+	mux.HandleFunc("GET /api/driver/session/{id}", a.driverStatus)
+	mux.HandleFunc("POST /api/driver/session/{id}/end", a.driverEnd)
 	return mux
+}
+
+// Caller holds a.mu. The same enrollment authorizes telemetry and driver APIs.
+func (a *App) mobileReporter(r *http.Request) (Reporter, bool) {
+	id := r.Header.Get("X-Device-ID")
+	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	reporter, ok := a.reporters[id]
+	src, sourceOK := a.sources[reporter.SourceID]
+	hash := SecretHash(bearer)
+	return reporter, ok && reporter.Enabled && bearer != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(reporter.TokenHash)) == 1 && sourceOK && src.Enabled && src.Kind == "mobile"
 }
 func (a *App) mobile(w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get("X-Device-ID")
-	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	a.mu.Lock()
-	reporter, ok := a.reporters[id]
-	src, sourceOK := a.sources[reporter.SourceID]
+	reporter, ok := a.mobileReporter(r)
 	assignments := sortedValues(a.assignments)
 	a.mu.Unlock()
-	hash := SecretHash(bearer)
-	if !ok || !reporter.Enabled || bearer == "" || subtle.ConstantTimeCompare([]byte(hash), []byte(reporter.TokenHash)) != 1 || !sourceOK || !src.Enabled || src.Kind != "mobile" {
+	if !ok {
 		http.Error(w, "unauthorized", 401)
 		return
 	}

@@ -73,3 +73,39 @@ More than one route only if the stop is shared by multiple routes
 ### Processing
 
 Calculates and updates the bus arrival time tags for each bus stop. Investigate and describe the best way to do this, e.g. bus speed/distance calculations, historic travel time from last stop (adjusted for time of day, day of week), schedule etc
+
+# Mobile Apps
+
+Eventually there will be a number of mobile apps for the planned variations of the fleet tracking app. Currently a public bus variation is implemented. Possible future variations are a 'Uber for mini buses' and a 'Delivery Fleet' variation. There will be a different mobile app for each variation but they will share common code for functions like server comminications, reporting GPS position, map display etc. The project layout must take the these variations and the common code into account.
+
+The apps will use Flutter for future iOS porting, but initially only Android is required.
+
+## Public bus app
+
+The app will be used by the driver and must provide the following features.
+
+ - A way to identify the driver
+ - Driver prepares for a trip: enter bus id, route, selects start time from a list.
+ - App shows current position and route on the map.
+ - Driver starts the trip.
+ - Driver ends the trip.
+ - Bus position is sent periodically to the server during the trip.
+ - Some indication of schedule adherance, minutes behind or ahead.
+
+The app must be very simple to use and have an uncluttered display during the trip for easy comprehension. A suggested layout is
+
+```
+-----------------------------------
+[Menu]                1 min late        <- late/early display in large font
+-----------------------------------
+
+
+
+     Map display area showing
+     Position, Route,
+
+
+
+------------------------------------
+
+```
