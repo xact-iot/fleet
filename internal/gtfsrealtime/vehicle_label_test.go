@@ -1,4 +1,4 @@
-package translink
+package gtfsrealtime
 
 import (
 	"encoding/json"
@@ -20,7 +20,7 @@ func TestNormalizePreservesPublicVehicleLabelSeparatelyFromID(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, stream := range []string{"positions", "trips"} {
-				batches, err := Normalize(raw, "translink", stream)
+				batches, err := Normalize(raw, "feed", stream)
 				if err != nil {
 					t.Fatal(err)
 				}

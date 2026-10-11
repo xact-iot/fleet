@@ -33,14 +33,15 @@ func testApp(t *testing.T, env string) *App {
 func TestRejectedSnapshotConflictDoesNotEnterMemoryInbox(t *testing.T) {
 	app := testApp(t, "demo")
 	ctx := context.Background()
-	if err := app.Bootstrap(ctx, Bootstrap{Sources: []Source{{ID: "translink", Kind: "translink", Purpose: "demo", Enabled: true, MaxAgeSeconds: 90}}}); err != nil {
+	t.Setenv("PUBLIC_BUS_INPUT_KEYS", `{"feed":"test-input-key"}`)
+	if err := app.ConfigureInputKeysFromEnv(ctx); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	send := func(id string, chunks int) businput.Reply {
 		t.Helper()
 		raw, _ := json.Marshal(businput.Batch{Version: 1, ID: id, Snapshot: &businput.Snapshot{ID: "snapshot", Stream: "positions", Timestamp: now, Full: true, Chunk: 0, Chunks: chunks}})
-		return app.Accept(ctx, "translink", raw, now)
+		return app.AcceptWithKey(ctx, "feed", raw, now, "test-input-key")
 	}
 	if r := send("first", 2); !r.OK {
 		t.Fatalf("first chunk: %s", r.Error)
@@ -64,8 +65,8 @@ func TestMobileReporterAndAssignmentChecks(t *testing.T) {
 	now := time.Now().UTC()
 	secret := "test-phone-secret"
 	app.mu.Lock()
-	app.sources = map[string]Source{"phone": {ID: "phone", Kind: "mobile", Purpose: "production", Enabled: true, MaxAgeSeconds: 90}}
-	app.reporters = map[string]Reporter{"phone1": {ID: "phone1", SourceID: "phone", VehicleID: "bus1", TokenHash: SecretHash(secret), Enabled: true}}
+	app.sources = map[string]Source{"phone": {ID: "phone", RequireAssignment: true, Purpose: "production", Enabled: true, MaxAgeSeconds: 90}}
+	app.reporters = map[string]Reporter{"phone1": {ID: "phone1", SourceID: "phone", TokenHash: SecretHash(secret), Enabled: true}}
 	app.assignments = map[string]Assignment{"a1": {ID: "a1", ReporterID: "phone1", VehicleID: "bus1", ValidFrom: now.Add(-time.Hour), ValidTo: now.Add(time.Hour)}}
 	app.mu.Unlock()
 	batch := businput.Batch{Version: 1, ID: "batch", Events: []businput.Event{{Version: 1, ID: "one", Epoch: "phone", Type: "vehicle_observation", ObservedAt: now, Position: &businput.Position{VehicleID: "bus1", AssignmentID: "a1", Lat: 49.28, Lon: -123.12}}}}

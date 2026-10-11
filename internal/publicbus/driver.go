@@ -17,7 +17,7 @@ import (
 	"fleet-tracking/internal/gtfs"
 )
 
-// Driver identification is a driver-entered operator ID, audited against the
+// Driver identification is a driver-entered name, audited against the
 // authenticated enrolled device. It is not an independent login credential.
 type driverSession struct {
 	ID         string     `json:"id"`
@@ -99,12 +99,12 @@ func (a *App) driverBootstrap(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	for _, s := range sessions {
 		assignment, exists := a.assignments[s.Assignment.ID]
-		if s.ReporterID == reporter.ID && s.EndedAt == nil && exists && now.Before(assignment.ValidTo) && (current == nil || s.StartedAt.After(current.StartedAt)) {
+		if s.ReporterID == reporter.ID && s.EndedAt == nil && exists && assignment.ReporterID == reporter.ID && assignment.VehicleID == s.Assignment.VehicleID && assignment.Trip.Key() == s.Assignment.Trip.Key() && now.Before(assignment.ValidTo) && (current == nil || s.StartedAt.After(current.StartedAt)) {
 			copy := s
 			current = &copy
 		}
 	}
-	driverJSON(w, map[string]any{"dataset_id": d.ID, "service_date": now.In(zone).Format("2006-01-02"), "timezone": zone.String(), "vehicle_id": reporter.VehicleID, "source_id": reporter.SourceID, "routes": routes, "session": current, "report_interval_seconds": 10, "max_age_seconds": a.sources[reporter.SourceID].MaxAgeSeconds})
+	driverJSON(w, map[string]any{"dataset_id": d.ID, "service_date": now.In(zone).Format("2006-01-02"), "timezone": zone.String(), "source_id": reporter.SourceID, "routes": routes, "session": current, "report_interval_seconds": 10, "max_age_seconds": a.sources[reporter.SourceID].MaxAgeSeconds})
 }
 func (a *App) driverDepartures(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
@@ -181,8 +181,8 @@ func (a *App) driverStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input.DriverID = strings.TrimSpace(input.DriverID)
-	if !businput.Token.MatchString(input.RequestID) || input.DriverID == "" || len(input.DriverID) > 128 || input.VehicleID != reporter.VehicleID {
-		http.Error(w, "driver ID and enrolled bus ID required", 400)
+	if !businput.Token.MatchString(input.RequestID) || input.DriverID == "" || len(input.DriverID) > 128 || !businput.Token.MatchString(input.VehicleID) || len(input.VehicleID) > 64 {
+		http.Error(w, "driver name and valid bus ID required", 400)
 		return
 	}
 	sessions, err := decodeValues[driverSession](r.Context(), a.Store, "driver_session")
@@ -227,23 +227,23 @@ func (a *App) driverStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A pre-authorized dispatcher assignment may be claimed by this device.
-	assignment := Assignment{ID: input.RequestID, VehicleID: reporter.VehicleID, ReporterID: reporter.ID, Trip: ref, ValidFrom: now, ValidTo: until}
+	assignment := Assignment{ID: input.RequestID, VehicleID: input.VehicleID, ReporterID: reporter.ID, Trip: ref, ValidFrom: now, ValidTo: until}
 	for _, other := range a.assignments {
 		if !now.Before(other.ValidTo) || !other.ValidFrom.Before(until) {
 			continue
 		}
-		if other.ReporterID == reporter.ID && other.VehicleID == reporter.VehicleID && other.Trip.Key() == ref.Key() && !now.Before(other.ValidFrom) {
+		if other.ReporterID == reporter.ID && other.VehicleID == input.VehicleID && other.Trip.Key() == ref.Key() && !now.Before(other.ValidFrom) {
 			assignment = other
 			continue
 		}
-		if other.ReporterID == reporter.ID || other.VehicleID == reporter.VehicleID || a.Environment == "production" && other.Trip.Key() == ref.Key() {
+		if other.ReporterID == reporter.ID || other.VehicleID == input.VehicleID || a.Environment == "production" && other.Trip.Key() == ref.Key() {
 			http.Error(w, "bus or departure already assigned", 409)
 			return
 		}
 	}
 	for _, s := range sessions {
 		current, exists := a.assignments[s.Assignment.ID]
-		if s.ReporterID == reporter.ID && s.EndedAt == nil && exists && now.Before(current.ValidTo) && current.Trip.Key() == s.Assignment.Trip.Key() {
+		if s.ReporterID == reporter.ID && s.EndedAt == nil && exists && current.ReporterID == reporter.ID && current.VehicleID == s.Assignment.VehicleID && now.Before(current.ValidTo) && current.Trip.Key() == s.Assignment.Trip.Key() {
 			http.Error(w, "end the current trip first", 409)
 			return
 		}
@@ -304,11 +304,11 @@ func (a *App) driverStatus(w http.ResponseWriter, r *http.Request) {
 	assignment, eligible := a.assignments[s.Assignment.ID]
 	if s.EndedAt != nil {
 		status = "ended"
-	} else if a.engine.Dataset == nil || a.engine.Dataset.ID != s.DatasetID || !eligible || !now.Before(assignment.ValidTo) || assignment.Trip.Key() != s.Assignment.Trip.Key() {
+	} else if a.engine.Dataset == nil || a.engine.Dataset.ID != s.DatasetID || !eligible || assignment.ReporterID != reporter.ID || assignment.VehicleID != s.Assignment.VehicleID || !now.Before(assignment.ValidTo) || assignment.Trip.Key() != s.Assignment.Trip.Key() {
 		status = "assignment_ended"
 	} else if a.engine.Completed[s.Assignment.Trip.Key()] {
 		status = "completed"
-	} else if t := a.engine.Tracks[reporter.SourceID+"/"+reporter.VehicleID]; t != nil && t.AssignmentID == s.Assignment.ID {
+	} else if t := a.engine.Tracks[reporter.SourceID+"/"+s.Assignment.VehicleID]; t != nil && t.AssignmentID == s.Assignment.ID {
 		status = t.State
 		observed = &t.ObservedAt
 		if t.Active() && now.Sub(t.ObservedAt) <= a.engine.Age(reporter.SourceID) && now.Sub(t.MatchedAt) <= a.engine.Age(reporter.SourceID) && !t.Deviation && t.Confidence != "unavailable" {
@@ -343,7 +343,7 @@ func (a *App) driverEnd(w http.ResponseWriter, r *http.Request) {
 	s.EndedAt = &now
 	assignment, exists := a.assignments[s.Assignment.ID]
 	// Never close a dispatcher replacement or mark a different dataset complete.
-	same := exists && assignment.ReporterID == reporter.ID && assignment.VehicleID == reporter.VehicleID && assignment.Trip.Key() == s.Assignment.Trip.Key()
+	same := exists && assignment.ReporterID == reporter.ID && assignment.VehicleID == s.Assignment.VehicleID && assignment.Trip.Key() == s.Assignment.Trip.Key()
 	complete := same && now.Before(assignment.ValidTo) && a.engine.Dataset != nil && a.engine.Dataset.ID == s.DatasetID
 	if same {
 		if now.Before(assignment.ValidTo) {
@@ -379,7 +379,7 @@ func (a *App) driverEnd(w http.ResponseWriter, r *http.Request) {
 		a.engine.Completed[s.Assignment.Trip.Key()] = true
 		a.savedCompletions[s.DatasetID+"/"+s.Assignment.Trip.Key()] = true
 	}
-	key := reporter.SourceID + "/" + reporter.VehicleID
+	key := reporter.SourceID + "/" + s.Assignment.VehicleID
 	if t := a.engine.Tracks[key]; t != nil && t.AssignmentID == s.Assignment.ID {
 		reason := "assignment_ended"
 		if complete {

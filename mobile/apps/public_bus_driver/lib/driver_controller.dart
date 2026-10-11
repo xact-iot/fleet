@@ -142,6 +142,29 @@ class DriverController extends ChangeNotifier {
         );
   }
 
+  Future<Map<String, dynamic>> suggestTrip(
+    String vehicleId, {
+    String? route,
+    String? date,
+  }) {
+    final p = position;
+    return api.request(
+      'GET',
+      '/api/driver/suggestion',
+      query: {
+        'vehicle_id': vehicleId.trim(),
+        'route_id': ?route,
+        'date': ?date,
+        if (p != null) ...{
+          'lat': '${p.latitude}',
+          'lon': '${p.longitude}',
+          'accuracy': '${p.accuracy}',
+          'observed_at': p.timestamp.toUtc().toIso8601String(),
+        },
+      },
+    );
+  }
+
   Future<List<Map<String, dynamic>>> departures(
     String route,
     String date,
@@ -181,6 +204,13 @@ class DriverController extends ChangeNotifier {
     Map<String, dynamic> geometry,
   ) async {
     if (busy || hasTrip) return;
+    final bus = vehicleId.trim();
+    if (!RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(bus)) {
+      error =
+          'Enter a valid bus ID using letters, digits, underscores or hyphens.';
+      _notify();
+      return;
+    }
     busy = true;
     error = null;
     _notify();
@@ -189,8 +219,8 @@ class DriverController extends ChangeNotifier {
       local.pendingStart ??= {
         'request_id': newRequestId(),
         'driver_id': enrollment.driverId,
-        'vehicle_id': vehicleId.trim(),
-        'dataset_id': bootstrap!['dataset_id'],
+        'vehicle_id': bus,
+        'dataset_id': geometry['dataset_id'] ?? bootstrap!['dataset_id'],
         'trip': choice['trip'],
       };
       local.trip = geometry;

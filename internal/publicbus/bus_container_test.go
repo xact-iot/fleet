@@ -15,9 +15,9 @@ func TestVehiclesPublishBelowBusesAndIgnoreOldRootDevices(t *testing.T) {
 	app := testApp(t, "demo")
 	now := time.Now().UTC()
 	app.engine = arrivals.New(&gtfs.Dataset{})
-	app.sources["translink"] = Source{ID: "translink", Kind: "translink", Purpose: "demo", Enabled: true, MaxAgeSeconds: 90}
-	app.engine.Apply(businput.Event{Version: 1, ID: "position", Source: "translink", Epoch: "test", Sequence: 1, Type: "vehicle_observation", ObservedAt: now, Position: &businput.Position{VehicleID: "bus1", Lat: 49.28, Lon: -123.12}})
-	id := app.engine.Tracks["translink/bus1"].DeviceName
+	app.sources["feed"] = Source{ID: "feed", Kind: "feed", Purpose: "demo", Enabled: true, MaxAgeSeconds: 90}
+	app.engine.Apply(businput.Event{Version: 1, ID: "position", Source: "feed", Epoch: "test", Sequence: 1, Type: "vehicle_observation", ObservedAt: now, Position: &businput.Position{VehicleID: "bus1", Lat: 49.28, Lon: -123.12}})
+	id := app.engine.Tracks["feed/bus1"].DeviceName
 	snapshots := app.Snapshots(now)
 	if len(snapshots) != 1 || snapshots[0].Type != busDeviceType || snapshots[0].ID != id {
 		t.Fatalf("vehicle destination: %#v", snapshots)
@@ -25,7 +25,7 @@ func TestVehiclesPublishBelowBusesAndIgnoreOldRootDevices(t *testing.T) {
 	if _, ok := snapshots[0].Groups["meta"]["orientation"].(float64); !ok {
 		t.Fatal("bus snapshot omitted orientation")
 	}
-	app.engine.Apply(businput.Event{Source: "translink", Type: "vehicle_observation", ObservedAt: now.Add(time.Second), Position: &businput.Position{VehicleID: "bus1", Lat: 49.28, Lon: -123.119}})
+	app.engine.Apply(businput.Event{Source: "feed", Type: "vehicle_observation", ObservedAt: now.Add(time.Second), Position: &businput.Position{VehicleID: "bus1", Lat: 49.28, Lon: -123.119}})
 	if heading := app.Snapshots(now)[0].Groups["meta"]["orientation"].(float64); heading < 89 || heading > 91 {
 		t.Fatalf("derived orientation = %v", heading)
 	}
@@ -53,10 +53,10 @@ func TestBusSnapshotPublishesVehicleLabelWithoutChangingDeviceName(t *testing.T)
 	app := testApp(t, "demo")
 	now := time.Now().UTC()
 	app.engine = arrivals.New(&gtfs.Dataset{})
-	app.sources["translink"] = Source{ID: "translink", Kind: "translink", Purpose: "demo", Enabled: true, MaxAgeSeconds: 90}
+	app.sources["feed"] = Source{ID: "feed", Kind: "feed", Purpose: "demo", Enabled: true, MaxAgeSeconds: 90}
 	for i, label := range []string{"81207", "Bus 07 – Express", ""} {
 		at := now.Add(time.Duration(i) * time.Second)
-		app.engine.Apply(businput.Event{Source: "translink", Type: "vehicle_observation", ObservedAt: at, Position: &businput.Position{VehicleID: "internal-123", VehicleLabel: label, Lat: 49.28, Lon: -123.12}})
+		app.engine.Apply(businput.Event{Source: "feed", Type: "vehicle_observation", ObservedAt: at, Position: &businput.Position{VehicleID: "internal-123", VehicleLabel: label, Lat: 49.28, Lon: -123.12}})
 		snapshots := app.Snapshots(at)
 		if len(snapshots) != 1 {
 			t.Fatalf("snapshots: %#v", snapshots)

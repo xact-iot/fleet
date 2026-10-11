@@ -10,11 +10,11 @@
     "permissions": [
       {
         "name": "read",
-        "description": "View stops, routes, schedules and source status"
+        "description": "View stops, routes, schedules and driver status"
       },
       {
         "name": "manage",
-        "description": "Import/activate schedules and manage sources and assignments"
+        "description": "Import/activate schedules and manage phone enrollments and assignments"
       }
     ]
   },
@@ -28,7 +28,7 @@
     "activate",
     "rollback",
     "set_override",
-    "set_source",
+    "enroll_reporter",
     "set_assignment",
     "create_stop",
     "update_stop",
@@ -47,6 +47,7 @@
       "username": "app:public_bus",
       "password_env": "PUBLIC_BUS_NATS_PASSWORD",
       "publish": [
+        "xact.app.v1.default.public_bus.default.ingest.*",
         "xact.internal.ingest_request.default.PUBLIC_BUS.PUBLIC_BUS_STOP.*",
         "xact.internal.ingest_request.default.PUBLIC_BUS.PUBLIC_BUS_ROUTE.*",
         "xact.internal.ingest_request.default.PUBLIC_BUS.BUSES.*",
@@ -56,16 +57,6 @@
         "xact.app.v1.default.public_bus.default.request.*",
         "xact.app.v1.default.public_bus.default.ingest.*",
         "_INBOX.app_public_bus.>"
-      ]
-    },
-    {
-      "username": "app:translink",
-      "password_env": "TRANSLINK_NATS_PASSWORD",
-      "publish": [
-        "xact.app.v1.default.public_bus.default.ingest.translink"
-      ],
-      "subscribe": [
-        "_INBOX.app_translink.>"
       ]
     }
   ]

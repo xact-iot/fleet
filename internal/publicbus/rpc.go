@@ -3,6 +3,7 @@ package publicbus
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,7 +74,7 @@ func (a *App) Handle(ctx context.Context, op string, req Request, replySubject s
 	write := false
 	switch op {
 	case "get_status", "list_stops", "list_routes", "list_schedule", "list_archives", "list_trip_instances":
-	case "import_start", "activate", "rollback", "set_override", "set_source", "set_assignment", "end_assignment", "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":
+	case "import_start", "activate", "rollback", "set_override", "enroll_reporter", "set_assignment", "end_assignment", "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":
 		write = true
 	default:
 		return fail("invalid", errors.New("unknown operation"))
@@ -341,7 +342,8 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 		Enabled bool   `json:"enabled"`
 		Name    string `json:"name"`
 	}
-	var src Source
+	var reporter Reporter
+	var enrollmentSource *Source
 	var assignment Assignment
 	var manual manualWrite
 	if strings.HasPrefix(op, "create_") || strings.HasPrefix(op, "update_") || strings.HasPrefix(op, "delete_") {
@@ -352,6 +354,33 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 		}
 	}
 	switch op {
+	case "enroll_reporter":
+		// The authenticated operator generates a random token and sends only its
+		// SHA-256 digest. Raw credentials never enter RPC, audit or retry storage.
+		if e := json.Unmarshal(req.Payload, &reporter); e != nil {
+			return nil, e
+		}
+		digest, err := hex.DecodeString(reporter.TokenHash)
+		if !businput.Token.MatchString(reporter.ID) || err != nil || len(digest) != 32 {
+			return nil, errors.New("enrollment needs a device ID and SHA-256 token digest")
+		}
+		reporter.TokenHash = strings.ToLower(reporter.TokenHash)
+		reporter.Enabled = true
+		if reporter.SourceID == "" {
+			reporter.SourceID = "mobile_" + a.Environment
+		}
+		a.mu.Lock()
+		source, exists := a.sources[reporter.SourceID]
+		a.mu.Unlock()
+		if !exists && reporter.SourceID == "mobile_"+a.Environment {
+			source = Source{ID: reporter.SourceID, Name: "Driver phones", RequireAssignment: true, Purpose: a.Environment, Enabled: true, MaxAgeSeconds: 90}
+			enrollmentSource = &source
+		} else if !exists || !source.RequireAssignment || !source.Enabled {
+			return nil, errors.New("enrollment requires an enabled assignment-required source")
+		}
+		if err := ValidateSource(source, a.Environment); err != nil {
+			return nil, err
+		}
 	case "import_start":
 		if e := json.Unmarshal(req.Payload, &importReq); e != nil {
 			return nil, e
@@ -405,13 +434,6 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 		if !ok {
 			return nil, errors.New("unknown configured item; import it first")
 		}
-	case "set_source":
-		if e := json.Unmarshal(req.Payload, &src); e != nil {
-			return nil, e
-		}
-		if e := ValidateSource(src, a.Environment); e != nil {
-			return nil, e
-		}
 	case "end_assignment":
 		var input struct {
 			ID string `json:"id"`
@@ -434,7 +456,7 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 		if e := json.Unmarshal(req.Payload, &assignment); e != nil {
 			return nil, e
 		}
-		if !businput.Token.MatchString(assignment.ID) || assignment.VehicleID == "" || !assignment.ValidTo.After(assignment.ValidFrom) || assignment.ValidTo.Sub(assignment.ValidFrom) > 48*time.Hour {
+		if !businput.Token.MatchString(assignment.ID) || !businput.Token.MatchString(assignment.VehicleID) || len(assignment.VehicleID) > 64 || !assignment.ValidTo.After(assignment.ValidFrom) || assignment.ValidTo.Sub(assignment.ValidFrom) > 48*time.Hour {
 			return nil, errors.New("assignment needs a valid ID and a time window up to 48 hours")
 		}
 		a.mu.Lock()
@@ -449,7 +471,7 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 		}
 		for _, other := range a.assignments {
 			overlap := assignment.ValidFrom.Before(other.ValidTo) && other.ValidFrom.Before(assignment.ValidTo)
-			if other.ID != assignment.ID && overlap && (other.VehicleID == assignment.VehicleID || a.Environment == "production" && func() bool {
+			if other.ID != assignment.ID && overlap && (other.ReporterID == assignment.ReporterID || other.VehicleID == assignment.VehicleID || a.Environment == "production" && func() bool {
 				ref, _, valid := arrivals.NormalizeTrip(d, other.Trip)
 				return valid && ref.Key() == assignment.Trip.Key()
 			}()) {
@@ -457,12 +479,39 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 			}
 		}
 		a.mu.Unlock()
-		if !ok || !reporter.Enabled || reporter.VehicleID != assignment.VehicleID || !validTrip {
+		if !ok || !reporter.Enabled || !validTrip {
 			return nil, errors.New("reporter/vehicle/trip mismatch or overlapping assignment")
 		}
 	}
 	answer, e := a.Store.Mutate(ctx, actor, req.ID, op, *req.Revision, json.RawMessage(req.Payload), func(tx *sql.Tx, revision int64) (any, error) {
 		switch op {
+		case "enroll_reporter":
+			// Check inside the callback so committed request retries still return
+			// their original result, without silently replacing existing credentials.
+			var existing string
+			err := tx.QueryRowContext(ctx, a.Store.Query(`SELECT data FROM config_value WHERE kind='reporter' AND id=?`), reporter.ID).Scan(&existing)
+			if err == nil {
+				var saved Reporter
+				if err := json.Unmarshal([]byte(existing), &saved); err != nil {
+					return nil, err
+				}
+				if saved != reporter {
+					return nil, errors.New("device already enrolled; use its existing credentials")
+				}
+			} else if err != sql.ErrNoRows {
+				return nil, err
+			}
+			if enrollmentSource != nil {
+				if err := a.Store.SetValue(ctx, tx, "source", enrollmentSource.ID, *enrollmentSource); err != nil {
+					return nil, err
+				}
+			}
+			if err := a.Store.SetValue(ctx, tx, "reporter", reporter.ID, reporter); err != nil {
+				return nil, err
+			}
+			public := reporter
+			public.TokenHash = ""
+			return public, nil
 		case "import_start":
 			now := time.Now().UnixMilli()
 			raw, _ := json.Marshal(importReq)
@@ -473,8 +522,6 @@ func (a *App) mutate(ctx context.Context, op string, req Request, actor string, 
 			return map[string]any{"dataset_id": target, "synchronization": "pending"}, e
 		case "set_override":
 			return override, a.Store.SetValue(ctx, tx, override.Kind, override.ID, Override{override.Enabled, override.Name})
-		case "set_source":
-			return src, a.Store.SetValue(ctx, tx, "source", src.ID, src)
 		case "set_assignment", "end_assignment":
 			return assignment, a.Store.SetValue(ctx, tx, "assignment", assignment.ID, assignment)
 		case "create_stop", "update_stop", "delete_stop", "create_route", "update_route", "delete_route", "create_schedule", "update_schedule", "delete_schedule":

@@ -36,6 +36,7 @@ type App struct {
 	configMu                              sync.Mutex // Serializes dispatcher and driver assignment mutations.
 	engine                                *arrivals.Engine
 	sources                               map[string]Source
+	inputKeyHashes                        map[string]string
 	reporters                             map[string]Reporter
 	assignments                           map[string]Assignment
 	routeOverrides, stopOverrides         map[string]Override
@@ -150,7 +151,7 @@ func (a *App) Bootstrap(ctx context.Context, b Bootstrap) error {
 			}
 		}
 		for _, v := range b.Reporters {
-			if !businput.Token.MatchString(v.ID) || len(v.TokenHash) != 64 || v.VehicleID == "" {
+			if !businput.Token.MatchString(v.ID) || len(v.TokenHash) != 64 {
 				return nil, errors.New("invalid reporter enrollment")
 			}
 			if e := a.Store.SetValue(ctx, tx, "reporter", v.ID, v); e != nil {
@@ -200,6 +201,22 @@ func (a *App) Reload(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	// Unassigned demo/test producers are authorized by deployment keys. Ignore
+	// legacy persisted registrations; removing a key must revoke that source.
+	a.mu.Lock()
+	for id, src := range sources {
+		if !src.RequireAssignment && src.Purpose != "production" {
+			delete(sources, id)
+		}
+	}
+	for id := range a.inputKeyHashes {
+		if existing, ok := sources[id]; ok && existing.RequireAssignment {
+			a.mu.Unlock()
+			return errors.New("input key conflicts with an enrolled phone source")
+		}
+		sources[id] = Source{ID: id, Purpose: a.Environment, Enabled: true, MaxAgeSeconds: 90}
+	}
+	a.mu.Unlock()
 	reporters, e := decodeValues[Reporter](ctx, a.Store, "reporter")
 	if e != nil {
 		return e
@@ -337,7 +354,7 @@ func (a *App) Connect(nc *nats.Conn) error {
 		ctx, cancel := context.WithDeadline(a.ctx, deadline)
 		defer cancel()
 		source := m.Subject[strings.LastIndexByte(m.Subject, '.')+1:]
-		reply := a.Accept(ctx, source, m.Data, started)
+		reply := a.AcceptWithKey(ctx, source, m.Data, started, m.Header.Get(businput.InputKeyHeader))
 		elapsed := time.Since(started)
 		if ctx.Err() != nil {
 			log.Printf("input %s: processing deadline exceeded after %s; acknowledgment omitted", source, elapsed.Round(time.Millisecond))
@@ -356,6 +373,10 @@ func (a *App) Connect(nc *nats.Conn) error {
 	return nc.Flush()
 }
 func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Time) businput.Reply {
+	return a.AcceptWithKey(ctx, source, raw, now, "")
+}
+
+func (a *App) AcceptWithKey(ctx context.Context, source string, raw []byte, now time.Time, key string) businput.Reply {
 	reply := businput.Reply{Results: []businput.Result{}}
 	fail := func(e error) businput.Reply {
 		a.mu.Lock()
@@ -373,12 +394,19 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 	}
 	a.mu.Lock()
 	src, ok := a.sources[source]
+	keyHash := a.inputKeyHashes[source]
 	a.mu.Unlock()
 	if !ok || !src.Enabled {
 		return fail(errors.New("source disabled or unknown"))
 	}
 	if e := ValidateSource(src, a.Environment); e != nil {
 		return fail(e)
+	}
+	if !src.RequireAssignment && src.Purpose != "production" && !validInputKey(key, keyHash) {
+		return fail(errors.New("invalid input key"))
+	}
+	if src.RequireAssignment && b.Snapshot != nil {
+		return fail(errors.New("assignment-required source does not accept snapshots"))
 	}
 	if b.Snapshot != nil {
 		v := b.Snapshot
@@ -397,8 +425,8 @@ func (a *App) Accept(ctx context.Context, source string, raw []byte, now time.Ti
 		if e := v.Validate(now); e != nil {
 			return fail(e)
 		}
-		if src.Kind == "mobile" && v.Type != "vehicle_observation" {
-			return fail(errors.New("mobile source accepts only observations"))
+		if src.RequireAssignment && (v.Type != "vehicle_observation" || v.Deleted) {
+			return fail(errors.New("assignment-required source accepts only vehicle observations"))
 		}
 		if _, ok := events[v.ID]; ok {
 			return fail(errors.New("duplicate ID within batch"))

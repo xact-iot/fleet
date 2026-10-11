@@ -5,18 +5,22 @@ Status: proposed implementation contract, not an implemented API. Companion to t
 ## Independent programs
 
 ```text
-TransLink feeds -> standalone TransLink adapter --+
+GTFS-realtime feeds -> configured feed adapter ---+
                                                  |
 Standalone simulator / replay -------------------+-> NATS -> Public bus application -> XACT
                                                  |
 Production phones -> mobile HTTPS ingress --------+
 ```
 
-The application owns GTFS configuration, authorization, vehicle/trip assignments, stop inference, ETA calculation, history and XACT devices. It downloads static GTFS archives directly. The standalone adapter owns only realtime TransLink acquisition and translation. The simulator and adapter are testing/demo sources; neither is required or automatically started in production.
+The application owns GTFS configuration, authorization, vehicle/trip assignments, stop inference, ETA calculation, history and XACT devices. It downloads static GTFS archives directly. The standalone adapter owns only configured GTFS-realtime acquisition and translation. The simulator and adapter are testing/demo sources; neither is required or automatically started in production.
 
-Proposed executable: `cmd/translink-adapter`, with a dedicated launcher. Retain `cmd/simulator` as a standalone executable and add a public-bus common-contract mode. Share schema/serialization code, not an in-process provider dependency: the public-bus application must compile and run without importing the TransLink client or requiring its API key.
+Feed executable: `cmd/gtfs-rt-adapter`, with a dedicated launcher. Retain `cmd/simulator` as a standalone executable and add a public-bus common-contract mode. Share schema/serialization code, not an in-process provider dependency: the public-bus application must compile and run without importing the feed client or requiring its API key.
 
 Mobile ingress is part of the application deployment, hosted in its backend or deployed separately as needed. Phones initially use authenticated HTTPS with retryable batches. The ingress converts their reports into the same NATS input contract and waits for the application's acceptance reply. No bus-specific mobile endpoint is added to XACT. Direct mobile NATS could be considered later without changing the internal event types.
+
+Demo/simulation producers send `X-Public-Bus-Key` in each NATS request. The key must match their source ID in the application’s `PUBLIC_BUS_INPUT_KEYS` JSON map from `.env`. The app derives their source policies at every startup without widget source configuration. Missing, incorrect, removed and cross-source keys are rejected before processing. Scoped NATS credentials remain required. These keys are only enabled in demo/test environments.
+
+The core does not enumerate input producers. Registered sources have generic `id`, optional display `name`, `purpose`, `enabled`, `max_age_seconds` and `require_assignment` fields. Sources requiring assignments accept only non-deletion vehicle observations, enforce assignment-based vehicle/trip ownership and cannot submit snapshots. Other authorized sources can submit the common event and snapshot types. Production accepts only sources registered with `purpose=production`; scope and service credentials isolate demo producers. A legacy `kind` is retained as metadata; when an older phone source has no explicit assignment policy, loading `kind=mobile` preserves assignment enforcement. Provider attribution comes from feed metadata. Adapter credentials, acquisition settings and provider translation stay outside the core; `.env` may contain settings for multiple independently launched processes.
 
 ## Common observations and optional capabilities
 
@@ -47,7 +51,7 @@ Each normalized event has:
 | `observed_at` | UTC time of measurement or prediction generation, not transport receipt time |
 | `payload` | Type-specific data; optional fields retain absence |
 
-The application stamps `received_at`. Organisation, allowed schedule source, source purpose (`production/demo/test`) and vehicle authority come from registration, not trusted payload claims. Adapter vehicle identifiers are source-qualified; explicit registration maps them to canonical application vehicles. Phone identity is bound to an enrolled device and a current vehicle assignment rather than accepting an arbitrary posted vehicle ID.
+The application stamps `received_at`. Organisation, allowed schedule source, source purpose (`production/demo/test`) and vehicle authority come from registration, not trusted payload claims. Adapter vehicle identifiers are source-qualified; explicit registration maps them to canonical application vehicles. Phone identity comes from device enrollment, which contains no permanent vehicle binding. The driver selects the bus for each trip; a current timed assignment authorizes that device to report for the selected bus and trip. Telemetry cannot report an arbitrary vehicle outside that assignment.
 
 Illustrative normalized phone observation:
 

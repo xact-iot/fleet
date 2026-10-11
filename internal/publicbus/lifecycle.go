@@ -27,13 +27,13 @@ func (a *App) advanceLocked(ctx context.Context, now time.Time) error {
 	for key, t := range e.Tracks {
 		if t.Active() {
 			src := a.sources[t.Source]
-			if !src.Enabled {
+			if !src.Enabled || ValidateSource(src, a.Environment) != nil {
 				e.Retire(key, "source_disabled", now)
-			} else if src.Kind == "mobile" {
+			} else if src.RequireAssignment {
 				assignment, ok := a.assignments[t.AssignmentID]
 				reporter, reporterOK := a.reporters[assignment.ReporterID]
 				ref, _, valid := arrivals.NormalizeTrip(e.Dataset, assignment.Trip)
-				if !valid || !ok || !reporterOK || !reporter.Enabled || reporter.SourceID != t.Source || reporter.VehicleID != t.VehicleID || assignment.VehicleID != t.VehicleID || ref.Key() != t.Trip.Key() || now.Before(assignment.ValidFrom) || !now.Before(assignment.ValidTo) {
+				if !valid || !ok || !reporterOK || !reporter.Enabled || reporter.SourceID != t.Source || assignment.VehicleID != t.VehicleID || ref.Key() != t.Trip.Key() || now.Before(assignment.ValidFrom) || !now.Before(assignment.ValidTo) {
 					e.Retire(key, "assignment_ended", now)
 				}
 			}
@@ -89,11 +89,11 @@ func (a *App) advanceLocked(ctx context.Context, now time.Time) error {
 	return nil
 }
 func (a *App) applyEventLocked(src Source, v businput.Event, now time.Time) {
-	if v.Position != nil && v.Type == "vehicle_observation" && src.Kind == "mobile" {
+	if v.Position != nil && v.Type == "vehicle_observation" && src.RequireAssignment {
 		p := v.Position
 		assignment, ok := a.assignments[p.AssignmentID]
 		reporter, reporterOK := a.reporters[assignment.ReporterID]
-		if !ok || !reporterOK || !reporter.Enabled || reporter.SourceID != src.ID || reporter.VehicleID != p.VehicleID || assignment.VehicleID != p.VehicleID || v.ObservedAt.Before(assignment.ValidFrom) || !v.ObservedAt.Before(assignment.ValidTo) || !now.Before(assignment.ValidTo) {
+		if !ok || !reporterOK || !reporter.Enabled || reporter.SourceID != src.ID || assignment.VehicleID != p.VehicleID || v.ObservedAt.Before(assignment.ValidFrom) || !v.ObservedAt.Before(assignment.ValidTo) || !now.Before(assignment.ValidTo) {
 			a.engine.Counts["unassigned"]++
 			return
 		}
@@ -160,9 +160,9 @@ func (a *App) lifecycleDue(now time.Time) bool {
 		if age >= a.engine.Policy.Inactivity || t.State == "active" && age > a.engine.Age(t.Source) || a.engine.TerminalCompletionDue(t, now) {
 			return true
 		}
-		if src := a.sources[t.Source]; !src.Enabled {
+		if src := a.sources[t.Source]; !src.Enabled || ValidateSource(src, a.Environment) != nil {
 			return true
-		} else if src.Kind == "mobile" {
+		} else if src.RequireAssignment {
 			assignment, ok := a.assignments[t.AssignmentID]
 			if !ok || !now.Before(assignment.ValidTo) {
 				return true

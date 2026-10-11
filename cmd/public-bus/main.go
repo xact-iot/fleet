@@ -41,14 +41,14 @@ func main() {
 	defer app.Close()
 	app.ImportDir = businput.Env("PUBLIC_BUS_IMPORT_DIR", "./data/imports")
 	app.ProviderPredictions = os.Getenv("PUBLIC_BUS_PROVIDER_PREDICTIONS") == "true" && app.Environment != "production"
-	bootstrap, e := publicbus.LoadBootstrap(os.Getenv("PUBLIC_BUS_BOOTSTRAP"))
+	bootstrap, e := publicbus.LoadBootstrapFromEnv()
 	if e != nil {
 		log.Fatal(e)
 	}
 	if e = app.Bootstrap(ctx, bootstrap); e != nil {
 		log.Fatal(e)
 	}
-	if e = app.Reload(ctx); e != nil {
+	if e = app.ConfigureInputKeysFromEnv(ctx); e != nil {
 		log.Fatal(e)
 	}
 	if *importFile != "" {

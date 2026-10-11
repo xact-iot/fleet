@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,17 +17,41 @@ import (
 )
 
 type Source struct {
-	ID            string `json:"id"`
-	Kind          string `json:"kind"`
-	Purpose       string `json:"purpose"`
-	Enabled       bool   `json:"enabled"`
-	MaxAgeSeconds int    `json:"max_age_seconds"`
+	ID                string `json:"id"`
+	Name              string `json:"name,omitempty"`
+	Purpose           string `json:"purpose"`
+	Enabled           bool   `json:"enabled"`
+	MaxAgeSeconds     int    `json:"max_age_seconds"`
+	RequireAssignment bool   `json:"require_assignment"`
+	// Kind is retained as legacy metadata. Input behavior is controlled by policy,
+	// never by the name of the producer that supplied the common-contract events.
+	Kind string `json:"kind,omitempty"`
 }
+
+func (s *Source) UnmarshalJSON(data []byte) error {
+	type sourceJSON Source
+	var wire struct {
+		sourceJSON
+		RequireAssignment *bool `json:"require_assignment"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*s = Source(wire.sourceJSON)
+	if wire.RequireAssignment != nil {
+		s.RequireAssignment = *wire.RequireAssignment
+	} else {
+		// Preserve enrollment/assignment enforcement for pre-policy configurations.
+		// Serializing the source writes an explicit policy, including false.
+		s.RequireAssignment = s.Kind == "mobile"
+	}
+	return nil
+}
+
 type Reporter struct {
 	ID        string `json:"id"`
 	TokenHash string `json:"token_hash,omitempty"`
 	SourceID  string `json:"source_id"`
-	VehicleID string `json:"vehicle_id"`
 	Enabled   bool   `json:"enabled"`
 }
 type Assignment struct {
@@ -42,9 +67,10 @@ type Override struct {
 	Name    string `json:"name,omitempty"`
 }
 type Feed struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	URL         string `json:"url"`
+	Attribution string `json:"attribution,omitempty"`
 }
 type Bootstrap struct {
 	Sources     []Source     `json:"sources"`
@@ -107,22 +133,40 @@ func LoadBootstrap(file string) (Bootstrap, error) {
 	e = json.Unmarshal(raw, &b)
 	return b, e
 }
+
+// Deployment metadata uses the same schema for every input producer. Adapter
+// credentials, endpoints and polling options are consumed by the adapters only.
+func LoadBootstrapFromEnv() (Bootstrap, error) {
+	b, err := LoadBootstrap(os.Getenv("PUBLIC_BUS_BOOTSTRAP"))
+	if err != nil {
+		return b, err
+	}
+	for _, setting := range []struct {
+		name   string
+		target any
+	}{
+		{"PUBLIC_BUS_SOURCES", &b.Sources},
+		{"PUBLIC_BUS_FEEDS", &b.Feeds},
+	} {
+		if raw := os.Getenv(setting.name); raw != "" {
+			if err := json.Unmarshal([]byte(raw), setting.target); err != nil {
+				return b, fmt.Errorf("invalid %s: %w", setting.name, err)
+			}
+		}
+	}
+	return b, nil
+}
 func ValidateSource(v Source, environment string) error {
 	if !businput.Token.MatchString(v.ID) {
 		return errors.New("invalid source ID")
-	}
-	switch v.Kind {
-	case "mobile", "translink", "simulator", "replay":
-	default:
-		return errors.New("unsupported source kind")
 	}
 	switch v.Purpose {
 	case "production", "demo", "test":
 	default:
 		return errors.New("invalid source purpose")
 	}
-	if environment == "production" && (v.Kind != "mobile" || v.Purpose != "production") {
-		return errors.New("production accepts only production mobile sources")
+	if environment == "production" && v.Purpose != "production" {
+		return errors.New("production accepts only production sources")
 	}
 	if v.MaxAgeSeconds < 5 || v.MaxAgeSeconds > 600 {
 		return errors.New("source freshness must be 5–600 seconds")

@@ -22,7 +22,7 @@ func TestStopHTMLContainsOnlyTimestampedArrivals(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			d := &gtfs.Dataset{
 				Start: "2026-10-07", End: "2026-10-07",
-				Agencies: map[string]gtfs.Agency{"agency": {Name: "TransLink", Timezone: "America/Vancouver"}},
+				Agencies: map[string]gtfs.Agency{"agency": {Name: "Transit agency", Timezone: "America/Vancouver"}},
 				Stops:    map[string]gtfs.Stop{"stop": {ID: "stop", Name: "Eastbound Nelson St @ Cambie St"}},
 				Routes: map[string]gtfs.Route{
 					"oak":   {ID: "oak", AgencyID: "agency", ShortName: "017", LongName: "Oak"},
@@ -41,10 +41,10 @@ func TestStopHTMLContainsOnlyTimestampedArrivals(t *testing.T) {
 				d.Trips["other"] = &gtfs.Trip{ID: "other", RouteID: "other", ServiceID: "daily", Headsign: "99 <Other> & destination", Stops: []gtfs.StopTime{{StopID: "stop", Sequence: 1, Arrival: &seconds}}}
 			}
 			e := arrivals.New(d)
-			e.Apply(businput.Event{Source: "translink", Type: "service_alert", EntityID: "notice", ObservedAt: now, Alert: &businput.Alert{Text: "Lost property office closed; stop on another route closed"}})
+			e.Apply(businput.Event{Source: "feed", Type: "service_alert", EntityID: "notice", ObservedAt: now, Alert: &businput.Alert{Text: "Lost property office closed; stop on another route closed"}})
 			app := &App{
 				engine: e,
-				Feeds:  []Feed{{ID: "translink"}},
+				Feeds:  []Feed{{ID: "feed"}},
 				slots: []busconfig.Slot{
 					{StopID: "stop", RouteID: "other", Number: 3, Active: scenario != "inactive"},
 					{StopID: "stop", RouteID: "night", Number: 2, Active: scenario != "inactive"},
@@ -145,7 +145,7 @@ func TestStopHTMLIncludesBusForMatchingTrip(t *testing.T) {
 			}
 			app := &App{engine: e, slots: []busconfig.Slot{{StopID: "stop", RouteID: "r", Number: 1, Active: true}},
 				sources:   map[string]Source{"phone": {Enabled: true, MaxAgeSeconds: 90}},
-				reporters: map[string]Reporter{"reporter": {SourceID: "phone", VehicleID: "bus1", Enabled: true}},
+				reporters: map[string]Reporter{"reporter": {SourceID: "phone", Enabled: true}},
 			}
 			if scenario.assignment {
 				until := now.Add(time.Hour)

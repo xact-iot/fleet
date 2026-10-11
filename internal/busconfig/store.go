@@ -138,6 +138,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, e = tx.ExecContext(ctx, s.q(`INSERT INTO schema_migration(version,applied_at_ms) VALUES(1,?) ON CONFLICT(version) DO NOTHING`), time.Now().UnixMilli()); e != nil {
 		return e
 	}
+	if e = s.migratePhoneEnrollments(ctx, tx); e != nil {
+		return e
+	}
 	return tx.Commit()
 }
 

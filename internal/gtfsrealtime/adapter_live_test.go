@@ -1,4 +1,4 @@
-package translink
+package gtfsrealtime
 
 import (
 	"context"
@@ -12,9 +12,9 @@ import (
 
 // Opt-in live smoke test; production tests do not depend on a provider key.
 func TestLiveFeedMatchesCurrentSchedule(t *testing.T) {
-	key, dsn := os.Getenv("TRANSLINK_API_KEY"), os.Getenv("PUBLIC_BUS_TEST_DATABASE_URL")
-	if key == "" || dsn == "" {
-		t.Skip("set TRANSLINK_API_KEY and PUBLIC_BUS_TEST_DATABASE_URL")
+	endpoint, dsn := os.Getenv("GTFS_RT_POSITIONS_URL"), os.Getenv("PUBLIC_BUS_TEST_DATABASE_URL")
+	if endpoint == "" || dsn == "" {
+		t.Skip("set GTFS_RT_POSITIONS_URL and PUBLIC_BUS_TEST_DATABASE_URL")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -31,11 +31,15 @@ func TestLiveFeedMatchesCurrentSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := (Client{Key: key}).Fetch(ctx, "positions")
+	client, err := ClientFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	batches, err := Normalize(raw, "translink", "positions")
+	raw, err := client.Fetch(ctx, "positions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches, err := Normalize(raw, "feed", "positions")
 	if err != nil {
 		t.Fatal(err)
 	}

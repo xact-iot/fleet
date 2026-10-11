@@ -38,18 +38,36 @@ func (a *App) tripChoices(ctx context.Context, raw json.RawMessage) (any, error)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	d := a.engine.Dataset
+	choices, err := a.tripChoicesLocked(d, f.Date, f.RouteID)
+	if err != nil {
+		return nil, err
+	}
+	total := len(choices)
+	start := f.Offset
+	if start > total {
+		start = total
+	}
+	end := start + f.Limit
+	if end > total {
+		end = total
+	}
+	return map[string]any{"rows": choices[start:end], "total": total, "offset": start, "limit": f.Limit}, nil
+}
+
+// tripChoicesLocked enumerates concrete instances without pagination. Caller holds a.mu.
+func (a *App) tripChoicesLocked(d *gtfs.Dataset, date, routeID string) ([]tripChoice, error) {
 	choices := []tripChoice{}
 	if d != nil {
 		zone, err := d.Timezone()
 		if err != nil {
 			return nil, err
 		}
-		base, err := gtfs.ServiceTime(f.Date, 0, zone)
+		base, err := gtfs.ServiceTime(date, 0, zone)
 		if err != nil {
 			return nil, err
 		}
 		for _, t := range d.Trips {
-			if f.RouteID != "" && t.RouteID != f.RouteID || !d.ServiceActive(t.ServiceID, f.Date) || !enabled(a.routeOverrides, a.stopOverrides, "", t.RouteID) || !manualEnabled(a.manualStops, a.manualRoutes, "", t.RouteID) {
+			if routeID != "" && t.RouteID != routeID || !d.ServiceActive(t.ServiceID, date) || !enabled(a.routeOverrides, a.stopOverrides, "", t.RouteID) || !manualEnabled(a.manualStops, a.manualRoutes, "", t.RouteID) {
 				continue
 			}
 			times := gtfs.EffectiveTimes(t)
@@ -74,7 +92,7 @@ func (a *App) tripChoices(ctx context.Context, raw json.RawMessage) (any, error)
 				}
 			}
 			for _, start := range starts {
-				ref := businput.TripRef{TripID: t.ID, RouteID: t.RouteID, ServiceDate: f.Date}
+				ref := businput.TripRef{TripID: t.ID, RouteID: t.RouteID, ServiceDate: date}
 				if freq {
 					ref.StartTime = gtfs.FormatTime(&start)
 				}
@@ -92,14 +110,5 @@ func (a *App) tripChoices(ctx context.Context, raw json.RawMessage) (any, error)
 		}
 		return choices[i].DepartureAt < choices[j].DepartureAt
 	})
-	total := len(choices)
-	start := f.Offset
-	if start > total {
-		start = total
-	}
-	end := start + f.Limit
-	if end > total {
-		end = total
-	}
-	return map[string]any{"rows": choices[start:end], "total": total, "offset": start, "limit": f.Limit}, nil
+	return choices, nil
 }

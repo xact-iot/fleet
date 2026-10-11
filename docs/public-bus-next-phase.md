@@ -24,7 +24,7 @@ Repository inspection found:
 | `internal/service/server.go` | Mobile telemetry and health endpoints | Preserve shared fleet behavior; adapt public-bus mobile ingress to the common input contract with per-device authorization and offline retry |
 | `internal/xact/publisher.go` | Publishes vehicle-only tag groups with an ingest acknowledgement | Add generic device snapshots and stop reconciliation; retain acknowledged delivery |
 | `start-driver.sh` / `start-simulator.sh` | Simulator is the normal public-bus data source | Start the application independently; select a separate TransLink or simulator process for demos; production enables mobile ingress |
-| New `cmd/translink-adapter` | Not implemented | Independent poll/decode/normalize/publish program; only this process needs the TransLink realtime key |
+| New `cmd/gtfs-rt-adapter` | Not implemented | Independent poll/decode/normalize/publish program; only this process needs the TransLink realtime key |
 
 The sibling XACT checkout was inspected read-only:
 
@@ -36,7 +36,7 @@ The sibling XACT checkout was inspected read-only:
 
 ### Live development-data check
 
-A single authenticated read of each official endpoint succeeded using `TRANSLINK_API_KEY` from `.env`. No key was printed or copied into documentation. Protobuf envelopes were inspected for version, timestamp and entity counts; this is an access/structure check, not a complete decoder or static-to-realtime join test.
+A single authenticated read of each official endpoint succeeded using `GTFS_RT_API_KEY` from `.env`. No key was printed or copied into documentation. Protobuf envelopes were inspected for version, timestamp and entity counts; this is an access/structure check, not a complete decoder or static-to-realtime join test.
 
 | Feed | HTTP | Entities in sample |
 | --- | --- | --- |
@@ -80,7 +80,7 @@ Suggested components in the application repository:
 | --- | --- |
 | `internal/publicbus` | Application runtime, activation/reconciliation and stop-board scheduling |
 | `internal/gtfs` | Streaming ZIP/CSV import, validation, calendar/time resolution |
-| `cmd/translink-adapter` / `internal/translink` | Standalone program: poll, decode and normalize TransLink feeds; publish via NATS with scoped source credentials |
+| `cmd/gtfs-rt-adapter` / `internal/gtfsrealtime` | Standalone program: poll, decode and normalize TransLink feeds; publish via NATS with scoped source credentials |
 | `cmd/simulator` | Standalone common-contract producer, plus existing generic fleet/minibus modes |
 | `internal/businput` | Versioned input types, consumer validation, deduplication and source routing; shared producer library |
 | `internal/mobileingest` | Application-owned HTTPS phone ingress, device authentication and conversion to common observations |
@@ -181,7 +181,7 @@ The shared [input contract](public-bus-input-contract.md) separates observations
 | Process | Responsibilities | Credentials/configuration |
 | --- | --- | --- |
 | Public bus application | Static GTFS, operator configuration, input consumer, trip matching, arrivals, history and XACT publication | Application database, XACT integration and generic session lookup; no TransLink realtime key |
-| TransLink adapter | Poll vehicle/trip/alert feeds; normalize units and preserve provider semantics; publish bounded batches and source health | `TRANSLINK_API_KEY`, source ID and scoped NATS service credentials |
+| TransLink adapter | Poll vehicle/trip/alert feeds; normalize units and preserve provider semantics; publish bounded batches and source health | `GTFS_RT_API_KEY`, source ID and scoped NATS service credentials |
 | Simulator/replay | Publish the same observations; inject delays, dwell, missing GPS, offline batches and restart scenarios | Selected fixtures, deterministic seed/clock and its own scoped source credentials |
 | Mobile ingress | Authenticate enrolled phones, bind reports to authorized vehicles, accept retryable batches and forward common observations | Device credential validation and mobile-source NATS credentials; no provider key |
 
@@ -194,13 +194,13 @@ The standalone adapter uses `/v3/gtfsrealtime`, `/v3/gtfsposition`, and `/v3/gtf
 | `PUBLIC_BUS_ARRIVAL_HORIZON=2h` | Application: initial board search horizon; extend to next service when needed |
 | `BUS_INPUT_SOURCE_ID` | Producer: registered stable source ID, bound by service authorization rather than trusted solely from a payload |
 | `NATS_URL` / `NATS_CREDS_FILE` | Producer-specific connection and scoped credential file; generic XACT service support must permit such identities |
-| `TRANSLINK_API_KEY` | TransLink adapter only; read the existing environment variable without passing it into application/browser configuration |
-| `TRANSLINK_POLL_INTERVAL=30s` | Adapter: initial trip/position poll interval, subject to account limits |
-| `TRANSLINK_ALERT_POLL_INTERVAL=60s` | Adapter: initial alert interval |
+| `GTFS_RT_API_KEY` | TransLink adapter only; read the existing environment variable without passing it into application/browser configuration |
+| `GTFS_RT_POLL_INTERVAL=30s` | Adapter: initial trip/position poll interval, subject to account limits |
+| `GTFS_RT_ALERT_POLL_INTERVAL=60s` | Adapter: initial alert interval |
 | `PUBLIC_BUS_REALTIME_MAX_AGE=90s` | Application: initial TransLink entity freshness ceiling; use separate configurable phone thresholds based on reporting cadence |
 | Existing XACT tenant/zone and ingest connection settings | Application only; existing internal credentials remain a compatibility ingest path, never a phone or demo-producer credential |
 
-Remove the proposed `PUBLIC_BUS_SOURCE=translink` mode switch. Source registration and per-vehicle authority select accepted input; the application binary does not select or embed a provider. Add a launcher for `cmd/translink-adapter` and update the public-bus simulator mode to use the common contract. Keep existing generic simulator modes working.
+Remove the proposed `PUBLIC_BUS_SOURCE=translink` mode switch. Source registration and per-vehicle authority select accepted input; the application binary does not select or embed a provider. Add a launcher for `cmd/gtfs-rt-adapter` and update the public-bus simulator mode to use the common contract. Keep existing generic simulator modes working.
 
 Use explicit deployment profiles: **TransLink demo** starts the application plus adapter, **offline demo** starts the application plus simulator, and **production** starts the application plus mobile ingress. A missing producer never silently enables a simulator. Give demos separate organisations/zones/databases or equivalent application-enforced scope so sample buses cannot overwrite production vehicles.
 

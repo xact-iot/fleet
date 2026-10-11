@@ -4,7 +4,7 @@ The public bus application owns this database independently of XACT. `PUBLIC_BUS
 
 | Table | Columns and keys | Purpose |
 | --- | --- | --- |
-| `schema_migration` | `version` PK, `applied_at_ms` | Schema version 1 record. |
+| `schema_migration` | `version` PK, `applied_at_ms` | Version 1 creates tables; version 2 removes permanent bus bindings from reporter enrollment JSON. |
 | `configuration` | `id` PK fixed to 1, `revision`, `active_dataset`, `previous_dataset`, `scope` | Active schedule pointer, rollback pointer and optimistic configuration revision. |
 | `dataset` | `id` PK, `sha256`, `selection_hash`, `version`, `start_date`, `end_date`, `imported_at_ms`, `summary`, `content` (`BLOB`/`BYTEA`); unique `(sha256, selection_hash)` | Immutable validated GTFS subset, gzip-compressed JSON. The content holds agencies, bus routes, stops, trips and stop times, calendars and exceptions, shapes and exact frequencies. A different route selection creates a distinct dataset. |
 | `config_value` | `(kind,id)` PK, `data` | JSON source, reporter, assignment, route override and stop override settings. |
@@ -15,6 +15,10 @@ The public bus application owns this database independently of XACT. `PUBLIC_BUS
 | `telemetry_inbox` | `(source_id,event_id)` PK, `observed_at_ms`, `received_at_ms`, `payload_hash`, `payload_json`; index on `received_at_ms` | Legacy input journal retained for compatibility and 48-hour cleanup. The live application now uses a bounded in-memory hash cache; accepted batches/events are no longer inserted here or replayed on startup. |
 | `device_sync_state` | `(device_type,device_id)` PK, `desired_json`, `desired_hash`, `ack_hash`, `last_ack_at_ms`, `last_error` | Periodic checkpoint of the in-memory desired XACT snapshots, acknowledgment and retry state. New bus identities/sessions are saved before first publication for crash cleanup; normal updates checkpoint every 30 seconds. |
 | `observation` | `id` PK, `source_id`, `purpose`, `kind`, `observed_at_ms`, `data`; index on `observed_at_ms` | Best-effort position and lifecycle history with source provenance. Bounded memory queues flush in background batches every 30 seconds; saved observations expire after 30 days. |
+
+Phone enrollment records (`config_value.kind=reporter`) contain `id`, `source_id`, `token_hash` and `enabled`; they have no `vehicle_id`. The driver enters a Bus ID for each trip. The timed assignment (`kind=assignment`) and its driver session retain that bus, selected trip/route/service date and reporting window. One phone and one bus can each have only one overlapping assignment, and production also prevents duplicate trip ownership. Telemetry validates bus ownership against the assignment, never against enrollment.
+
+Schema migration 2 automatically removes the legacy `vehicle_id` field from saved reporter records when the backend opens the database. It preserves credentials, other enrollment metadata, assignments, driver sessions, imported schedules and history. No database reset or phone re-enrollment is required. Existing historical audit and retry records remain historical records.
 
 `dataset.content` is a compressed, validated snapshot rather than normalized GTFS SQL tables. The three widget tabs query its decoded stops, routes and schedule through the application. This simplifies atomic activation of a weekly feed and keeps SQLite and PostgreSQL behavior aligned. A future schema can normalize hot timetable indexes if full-feed profiling calls for it. The earlier [schema proposal](public-bus-database-schema.md) contains additional planned tables and is **not** a description of the migrations currently applied.
 

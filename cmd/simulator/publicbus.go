@@ -14,6 +14,10 @@ import (
 )
 
 func runPublicBus(archive string, count int, delay time.Duration) {
+	source, key, e := businput.ProducerFromEnv()
+	if e != nil {
+		log.Fatal(e)
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	d, e := gtfs.Import(ctx, archive, gtfs.ImportOptions{})
@@ -29,7 +33,6 @@ func runPublicBus(archive string, count int, delay time.Duration) {
 		log.Fatal(e)
 	}
 	defer nc.Drain()
-	source := businput.Env("BUS_INPUT_SOURCE_ID", "simulator")
 	subject, e := businput.Subject(businput.Env("XACT_TENANT", "default"), businput.Env("XACT_SCOPE", "default"), source)
 	if e != nil {
 		log.Fatal(e)
@@ -76,7 +79,7 @@ func runPublicBus(archive string, count int, delay time.Duration) {
 		}
 		batches := businput.Batches(events, businput.Snapshot{ID: fmt.Sprintf("%s-%d", epoch, sequence), Stream: "positions", Timestamp: now, Full: true})
 		for _, b := range batches {
-			if e = businput.Send(ctx, nc, subject, b); e != nil {
+			if e = businput.Send(ctx, nc, subject, b, key); e != nil {
 				log.Printf("simulation input: %v", e)
 			}
 		}

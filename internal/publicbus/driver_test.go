@@ -138,7 +138,7 @@ func TestDriverAuthorizationAndConflicts(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	bad := input
-	bad.VehicleID = "another-bus"
+	bad.VehicleID = "invalid bus"
 	if w := driverCall(t, a, "POST", "/api/driver/start", "driver", "secret", bad); w.Code != 400 {
 		t.Fatal(w.Code)
 	}
@@ -153,7 +153,7 @@ func TestDriverAuthorizationAndConflicts(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	a.mu.Lock()
-	a.reporters["second"] = Reporter{ID: "second", SourceID: "phone", VehicleID: "bus2", TokenHash: SecretHash("other"), Enabled: true}
+	a.reporters["second"] = Reporter{ID: "second", SourceID: "phone", TokenHash: SecretHash("other"), Enabled: true}
 	a.mu.Unlock()
 	if w := driverCall(t, a, "POST", "/api/driver/start", "driver", "secret", input); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
@@ -179,7 +179,7 @@ func TestDriverAuthorizationAndConflicts(t *testing.T) {
 func TestConcurrentDriverStartsClaimDepartureOnce(t *testing.T) {
 	a, input := driverFixture(t)
 	a.mu.Lock()
-	a.reporters["second"] = Reporter{ID: "second", SourceID: "phone", VehicleID: "bus2", TokenHash: SecretHash("other"), Enabled: true}
+	a.reporters["second"] = Reporter{ID: "second", SourceID: "phone", TokenHash: SecretHash("other"), Enabled: true}
 	a.mu.Unlock()
 	var wg sync.WaitGroup
 	codes := make(chan int, 2)

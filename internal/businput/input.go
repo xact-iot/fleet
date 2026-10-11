@@ -1,5 +1,5 @@
 // Package businput is the provider-independent observation protocol shared by
-// phones, the simulator, the TransLink adapter and the application consumer.
+// phones, external producers and the application consumer.
 package businput
 
 import (
@@ -184,8 +184,12 @@ func ConnectFromEnv(name string) (*nats.Conn, error) {
 // Feed acknowledgments finish before XACT's 30-second dynamic reply grant expires.
 const RequestTimeout = 25 * time.Second
 const RequestDeadlineHeader = "X-Public-Bus-Deadline"
+const InputKeyHeader = "X-Public-Bus-Key"
 
-func Send(ctx context.Context, nc *nats.Conn, subject string, b Batch) error {
+func Send(ctx context.Context, nc *nats.Conn, subject string, b Batch, key string) error {
+	if key == "" {
+		return errors.New("BUS_INPUT_KEY required")
+	}
 	raw, e := json.Marshal(b)
 	if e != nil {
 		return e
@@ -198,6 +202,7 @@ func Send(ctx context.Context, nc *nats.Conn, subject string, b Batch) error {
 	request := &nats.Msg{Subject: subject, Data: raw, Header: nats.Header{}}
 	deadline, _ := c.Deadline()
 	request.Header.Set(RequestDeadlineHeader, fmt.Sprint(deadline.UnixMilli()))
+	request.Header.Set(InputKeyHeader, key)
 	msg, e := nc.RequestMsgWithContext(c, request)
 	if e != nil {
 		return e
@@ -248,4 +253,14 @@ func Env(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// ProducerFromEnv requires an explicit identity and application input key.
+// Scoped NATS credentials remain necessary for transport authorization.
+func ProducerFromEnv() (string, string, error) {
+	source, key := os.Getenv("BUS_INPUT_SOURCE_ID"), os.Getenv("BUS_INPUT_KEY")
+	if !Token.MatchString(source) || key == "" || strings.ContainsAny(key, "\r\n") {
+		return "", "", errors.New("BUS_INPUT_SOURCE_ID and BUS_INPUT_KEY required")
+	}
+	return source, key, nil
 }

@@ -1,0 +1,14 @@
+[
+  {
+    "username": "app:gtfs_feed",
+    "password_env": "GTFS_RT_NATS_PASSWORD",
+    "publish": ["xact.app.v1.default.public_bus.default.ingest.feed"],
+    "subscribe": ["_INBOX.app_gtfs_feed.>"]
+  },
+  {
+    "username": "app:bus_simulator",
+    "password_env": "BUS_SIMULATOR_NATS_PASSWORD",
+    "publish": ["xact.app.v1.default.public_bus.default.ingest.simulator"],
+    "subscribe": ["_INBOX.app_bus_simulator.>"]
+  }
+]

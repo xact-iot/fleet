@@ -20,7 +20,7 @@ XACT_API_URL=http://127.0.0.1:8080/xact
 PUBLIC_BUS_DATABASE_URL=sqlite:./data/public-bus.db
 ```
 
-Set `XACT_ZONE` when the deployment uses a zone. `PUBLIC_BUS_DATABASE_URL` defaults to `sqlite:./data/public-bus.db`; PostgreSQL must use a database separate from XACT's. `PUBLIC_BUS_ENVIRONMENT` defaults to `production`, which rejects demo sources. Set it to `demo` or `test` only when running the TransLink adapter or GTFS simulator. Keep `.env` and any `PUBLIC_BUS_BOOTSTRAP` file restricted because they contain credentials or reporter token hashes.
+Set `XACT_ZONE` when the deployment uses a zone. `PUBLIC_BUS_DATABASE_URL` defaults to `sqlite:./data/public-bus.db`; PostgreSQL must use a database separate from XACT's. `PUBLIC_BUS_ENVIRONMENT` defaults to `production`, which rejects demo sources. Set it to `demo` or `test` only when running external demo feeds or the GTFS simulator. Keep `.env` and any `PUBLIC_BUS_BOOTSTRAP` file restricted because they contain credentials or reporter token hashes.
 
 Start XACT first, then run:
 
@@ -43,7 +43,9 @@ The launcher still checks scoped NATS credentials for the `-import` command. Rev
 
 ### Demo data and map
 
-For a live TransLink demo, run the app with `PUBLIC_BUS_ENVIRONMENT=demo`, configure an enabled TransLink source, and run `start-translink-adapter.sh` with `TRANSLINK_API_KEY` and its own scoped NATS credentials (`NATS_USER=app:translink` in the example manifest). The repeatable simulator uses `go run ./cmd/simulator -gtfs /path/to/google_transit.zip` with an enabled simulator source and its own scoped NATS credentials. Each process needs its designated service account; the launch scripts load the shared `.env`, so use separate process environments when their credentials differ.
+For demo or simulation input, run the app with `PUBLIC_BUS_ENVIRONMENT=demo` or `test` and put a JSON source-to-key map in `PUBLIC_BUS_INPUT_KEYS` in `.env`. Each producer supplies its source ID and matching key with every NATS batch. The app registers those sources from the map at startup; no source configuration is needed in the widget. Removing a key and restarting revokes the source. Production rejects these keys.
+
+Run `./start-gtfs-rt-adapter.sh` for configured GTFS-realtime feeds, or `./start-bus-simulator.sh -gtfs /path/to/google_transit.zip` for simulation. Set `GTFS_RT_SOURCE_ID` / `GTFS_RT_INPUT_KEY` or `BUS_SIMULATOR_SOURCE_ID` / `BUS_SIMULATOR_INPUT_KEY` to match the application's key map. Configure provider feed URLs, optional provider API authentication and scoped NATS credentials in `.env`. The provider API key and application input key serve separate purposes. Direct `go run` uses `BUS_INPUT_SOURCE_ID` and `BUS_INPUT_KEY`. See [demo environment settings](examples/public-bus-demo.env) and [optional producer services](examples/public-bus-demo-services.json). Neither producer starts automatically.
 
 In XACT, add Area Map icon layers for `PUBLIC_BUS.PUBLIC_BUS_STOP.*` and `PUBLIC_BUS.*`, and a route layer for `PUBLIC_BUS.PUBLIC_BUS_ROUTE.*`; prefix those patterns with `<zone>.` when `XACT_ZONE` is set. The app builds stops and route paths from the active GTFS dataset in its database at startup and after widget edits. Route and stop labels include the GTFS agency name. Stops use GTFS coordinates and can show `display.arrivals_html` in an HTML Widget at higher zoom. Vehicles use `meta.lat` and `meta.lon`. See the [map setup](docs/public-bus-operations.md#phone-reporters-and-map) for details.
 

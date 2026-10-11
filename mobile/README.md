@@ -21,11 +21,40 @@ flutter build apk --debug
 
 The APK is `build/app/outputs/flutter-apk/app-debug.apk`. Install with `adb install -r <apk>`. The server URL can also be entered on the enrollment screen.
 
-For a local Android emulator with the backend on port 8091:
+For a local Android emulator with the backend on port 8091, run this from the repository root:
 
 ```sh
-flutter run --dart-define=ALLOW_HTTP=true --dart-define=SERVER_URL=http://10.0.2.2:8091
+./start-bus-driver.sh
+# Select another virtual device or backend:
+./start-bus-driver.sh --avd xact_api_36 --server-url http://10.0.2.2:8091
 ```
+
+The launcher starts or reuses the selected emulator, waits for Android to boot, fetches Flutter dependencies, rebuilds the debug APK, reinstalls it while preserving enrollment and saved trip data, and stops/relaunches the app. It exits after launch; the app and emulator stay running. It prefers `xact_api_36` when installed, otherwise chooses the first available AVD. It uses the cold-start software graphics settings below. Start the backend separately with `./start-public-bus-app.sh`; enrollment is still required in the app. Use `./start-bus-driver.sh --help` for executable overrides, boot timeout and extra `flutter build apk` arguments.
+
+To run manually, first start an emulator. `flutter run` needs a running Android device; it does not launch an emulator automatically. Run from the app directory (the directory containing `pubspec.yaml`):
+
+```sh
+cd ~/projects/fleet-tracking/mobile/apps/public_bus_driver
+flutter emulators
+flutter emulators --launch xact_api_36
+# Wait for Android to finish booting, then find its device ID:
+flutter devices
+flutter run -d emulator-5554 --dart-define=ALLOW_HTTP=true --dart-define=SERVER_URL=http://10.0.2.2:8091
+```
+
+`xact_api_36` is the existing emulator on this development machine; replace it with an ID from `flutter emulators` on another machine. Likewise, use the Android device ID shown by `flutter devices` if it differs from `emulator-5554`. Linux and Chrome targets cannot run this Android-only app. The Web/Linux SDK downloads printed by Flutter do not indicate an app error.
+
+If the emulator closes during form entry, try a cold start with software graphics, Vulkan disabled and a smaller RAM allocation:
+
+```sh
+~/Android/Sdk/emulator/emulator -avd xact_api_36 -gpu swiftshader -feature -Vulkan -memory 1536 -no-snapshot
+```
+
+These settings recovered the local emulator; the original shutdown had no available crash trace, so its cause is unconfirmed. After reproducing a failure, inspect `adb logcat -d -b crash` for an Android crash. An emulator process failure may leave that buffer empty.
+
+For slow emulator drawing or a System UI responsiveness dialog, the local recovery also used `adb shell wm size 720x1280` and `adb shell wm density 280`. Restore the original display with `adb shell wm size reset` and `adb shell wm density reset`.
+
+For a physical Android phone, enable Developer options and USB debugging, connect it over USB, accept its debugging authorization prompt and select its ID from `flutter devices`. `10.0.2.2` is the Android emulator's address for the development host; a physical phone should use your reachable HTTPS server URL instead.
 
 HTTP is permitted only for loopback/localhost or the Android emulator host with `ALLOW_HTTP=true`. Only the debug Android manifest permits cleartext traffic. Release builds require HTTPS. Credentials are never forwarded through redirects.
 
@@ -34,17 +63,23 @@ For signed releases, create `android/key.properties` (ignored by Git) with `stor
 ## Operator setup
 
 1. Activate a GTFS dataset or configure manual routes and schedules in the public bus application.
-2. Enroll an enabled reporter with a unique device ID, hashed token, vehicle ID and enabled `mobile` source. See the [operator guide](../docs/public-bus-operations.md).
+2. On the phone, enter **Driver Name** and copy its automatically generated **Device ID**. In the operator widget's **Drivers → Enroll driver phone**, paste that ID and click **Enroll phone**. The widget automatically generates a random enrollment token. The default mobile source is created if needed, including for an already initialized database. See the [operator guide](../docs/public-bus-operations.md).
 3. Expose `/api/driver/*` and `/api/telemetry` through the same HTTPS reverse proxy to the public bus HTTP listener. Phones do not need XACT or NATS credentials.
-4. Give drivers the server URL, device ID, original enrollment token and their operator driver ID. Each device is restricted to its enrolled bus; changing buses requires dispatcher re-enrollment.
+4. Give the driver the server URL and generated enrollment token. Copy/save the token before hiding it or closing the widget; the server cannot retrieve it later. Enrollment identifies the phone; the driver enters a Bus ID before each trip. The same phone can drive different buses on successive trips.
 
-Driver ID is self-declared identification recorded against the authenticated device in the server audit trail, rather than a separate password-based driver account. Enrollment credentials and driver ID use secure platform storage. Android app backup is disabled.
+Driver Name is self-declared identification recorded against the authenticated device in the server audit trail, rather than a separate password-based driver account. It remains `driver_id` in storage and the HTTP API for compatibility. Enrollment credentials, driver name and a random UUID for the installation use secure platform storage. The device ID survives app restart and sign-out; clearing Android app data or reinstalling requires a new enrollment. Existing operator-provided IDs can still be entered manually. No phone or SIM identifier permission is needed. Android app backup is disabled.
+
+To enable this operator workflow after upgrading, install the updated widget and add `enroll_reporter` to XACT's installed application manifest, preserving deployment-specific service settings. Restart the public bus application and hard-refresh the dashboard (Ctrl+Shift+R) to reload both the widget and application permissions. XACT reads application operations on browser reconnect; it needs a restart only if service settings change. No database reset or re-enrollment is required; backend schema migration 2 removes legacy enrollment bus bindings and retains tokens and active assignments.
 
 ## Driver workflow
 
-Enter driver ID and enrollment details once. Choose bus ID, route, service date and a scheduled departure while parked. The preview shows the selected trip's shape, ordered stops and current GPS position. Departures retain their GTFS service date, destination and extended times such as `25:10:00`. Exact frequency instances are selectable; non-exact frequency services are not. Service dates use the agency timezone.
+Enter driver name and enrollment details once. Enter the bus ID for this trip while parked. The app suggests the route, service date and scheduled departure, keeping every field editable. Review or adjust the form, then tap **Start trip**. Suggestions never start a session or publish a live bus. **Suggest trip again** resets manual route/date choices and refreshes the suggestion. Enrollment does not prefill a bus. The preview shows the selected trip's shape, ordered stops and current GPS position. Departures retain their GTFS service date, destination and extended times such as `25:10:00`. Exact frequency instances are selectable; non-exact frequency services are not. Service dates use the agency timezone.
 
-**Start trip** creates or claims a dispatcher assignment for the enrolled bus. It records driver ID and a session; fresh GPS telemetry activates the live bus. Starts are allowed from two hours before departure until two hours after scheduled finish. A new assignment expires two hours after finish; claimed assignments retain dispatcher expiry. Conflicting vehicle/reporter assignments and duplicate production trip ownership are rejected.
+Suggestions prefer an eligible dispatcher assignment for that bus and enrolled phone. Otherwise they use a departure stop within 1 km of fresh GPS (at most one minute old and at most 100 m accuracy), the bus's latest completed-session route within 24 hours from the same telemetry source, then the scheduled departure nearest the server's current time. Nearby-stop suggestions take precedence over route history. Matching a bus's past route is a hint, not a permanent vehicle binding. Driver-edited route and service date constrain subsequent suggestions; a manually selected departure is preserved when GPS arrives later. Changing the bus refreshes the departure while retaining manual route/date choices. If no candidate is available, the driver can select a route, date and departure manually.
+
+Candidates respect active calendars and exceptions, enabled routes, completion and assignment conflicts, and the existing start window. The search includes preceding service days for GTFS times through `167:59:59`, plus tomorrow for early starts. Overnight suggestions retain the original service date and extended departure time. Schedule-based suggestions are best guesses for driver review; they do not prove the bus is allocated to that trip.
+
+**Start trip** creates or claims a dispatcher assignment for the Bus ID entered for this trip. It records driver name and a session; fresh GPS telemetry activates the live bus. Starts are allowed from two hours before departure until two hours after scheduled finish. A new assignment expires two hours after finish; claimed assignments retain dispatcher expiry. Conflicting vehicle/reporter assignments and duplicate production trip ownership are rejected.
 
 During the trip, a large header shows `1 min late`, `2 min early` or `On time`. The map follows the bus; dragging stops follow and the location button restores it. A small footer identifies route, destination and bus. End trip, GPS retry and connection retry are in the menu. Ending requires confirmation and stops reporting immediately.
 
@@ -68,7 +103,8 @@ All endpoints require `Authorization: Bearer <enrolled token>` and `X-Device-ID:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/driver/bootstrap` | Enrolled bus/source, agency timezone/date, enabled routes and current session |
+| `GET /api/driver/bootstrap` | Enrolled source, agency timezone/date, enabled routes and current session (including its chosen bus) |
+| `GET /api/driver/suggestion?vehicle_id=...` | Read-only trip suggestion and its reason; optional `route_id`, `date`, and GPS `lat`, `lon`, `accuracy`, `observed_at` constraints/hints |
 | `GET /api/driver/departures?route_id=...&date=YYYY-MM-DD&offset=0` | Up to 100 selectable trip instances per page, GTFS times and epoch timestamps |
 | `GET /api/driver/trip?dataset_id=...&trip_id=...&date=...&start_time=...` | Selected trip shape and ordered stops; stop polyline fallback without a shape |
 | `POST /api/driver/start` | `{request_id, driver_id, vehicle_id, dataset_id, trip}`; creates/claims assignment and saves session |
@@ -81,6 +117,7 @@ Start/end are audited configuration mutations and increment revision; an open di
 
 ```sh
 go test -race ./...
+node plugins/widgets/public-bus-config/enrollment.test.cjs
 cd mobile/packages/fleet_mobile
 flutter pub get
 flutter analyze

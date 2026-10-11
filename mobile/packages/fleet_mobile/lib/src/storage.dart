@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 
 class Enrollment {
   final String server, deviceId, token, driverId;
@@ -22,6 +23,21 @@ class Enrollment {
 
 class EnrollmentStore {
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
+  Future<String>? _deviceId;
+
+  /// Identifies this installation without phone/SIM permissions. Keep it when
+  /// signing out; clearing app data or reinstalling requires a new enrollment.
+  Future<String> deviceId() => _deviceId ??= _loadDeviceId();
+
+  Future<String> _loadDeviceId() async {
+    final saved = await _secure.read(key: 'installation_device_id');
+    if (saved != null && saved.isNotEmpty) return saved;
+    final enrolled = await load();
+    final id = enrolled?.deviceId ?? const Uuid().v4();
+    await _secure.write(key: 'installation_device_id', value: id);
+    return id;
+  }
+
   Future<Enrollment?> load() async {
     final raw = await _secure.read(key: 'enrollment');
     return raw == null

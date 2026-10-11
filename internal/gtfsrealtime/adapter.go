@@ -1,6 +1,6 @@
-// Package translink belongs to the standalone demo adapter. The application does
-// not import it and does not require any provider credentials.
-package translink
+// Package gtfsrealtime fetches configurable GTFS-realtime feeds and translates
+// them into the common observation contract.
+package gtfsrealtime
 
 import (
 	"context"
@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"fleet-tracking/internal/businput"
@@ -18,37 +20,86 @@ import (
 )
 
 type Client struct {
-	Key  string
-	HTTP *http.Client
+	Key       string
+	KeyParam  string
+	KeyHeader string
+	Endpoints map[string]string
+	HTTP      *http.Client
 }
+
+func ClientFromEnv() (Client, error) {
+	c := Client{Key: os.Getenv("GTFS_RT_API_KEY"), KeyParam: os.Getenv("GTFS_RT_API_KEY_PARAM"), KeyHeader: os.Getenv("GTFS_RT_API_KEY_HEADER"), Endpoints: map[string]string{}}
+	for _, stream := range []string{"positions", "trips", "alerts"} {
+		endpoint := os.Getenv("GTFS_RT_" + strings.ToUpper(stream) + "_URL")
+		if endpoint == "" {
+			continue
+		}
+		u, err := url.Parse(endpoint)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+			return c, errors.New("GTFS realtime endpoints require configured HTTPS URLs")
+		}
+		c.Endpoints[stream] = endpoint
+	}
+	if len(c.Endpoints) == 0 {
+		return c, errors.New("configure at least one GTFS_RT_*_URL")
+	}
+	if c.KeyParam != "" && c.KeyHeader != "" {
+		return c, errors.New("choose one GTFS realtime API key parameter or header")
+	}
+	if (c.KeyParam != "" || c.KeyHeader != "") && c.Key == "" {
+		return c, errors.New("GTFS_RT_API_KEY required")
+	}
+	if c.Key != "" && c.KeyParam == "" && c.KeyHeader == "" {
+		return c, errors.New("configure GTFS_RT_API_KEY_PARAM or GTFS_RT_API_KEY_HEADER")
+	}
+	return c, nil
+}
+
+func (c Client) Streams() []string {
+	out := []string{}
+	for _, stream := range []string{"positions", "trips", "alerts"} {
+		if c.Endpoints[stream] != "" {
+			out = append(out, stream)
+		}
+	}
+	return out
+}
+
 type HTTPError struct {
 	Status     int
 	RetryAfter time.Duration
 }
 
-func (e HTTPError) Error() string { return fmt.Sprintf("TransLink HTTP %d", e.Status) }
+func (e HTTPError) Error() string { return fmt.Sprintf("GTFS realtime HTTP %d", e.Status) }
 func (c Client) Fetch(ctx context.Context, stream string) ([]byte, error) {
-	paths := map[string]string{"positions": "gtfsposition", "trips": "gtfsrealtime", "alerts": "gtfsalerts"}
-	p, ok := paths[stream]
-	if !ok {
-		return nil, errors.New("unknown feed stream")
+	endpoint, ok := c.Endpoints[stream]
+	if !ok || endpoint == "" {
+		return nil, errors.New("feed stream is not configured")
 	}
-	if c.Key == "" {
-		return nil, errors.New("TRANSLINK_API_KEY required")
+	u, e := url.Parse(endpoint)
+	if e != nil {
+		return nil, errors.New("invalid feed endpoint")
 	}
-	endpoint := "https://gtfsapi.translink.ca/v3/" + p + "?" + url.Values{"apikey": []string{c.Key}}.Encode()
-	req, e := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	if c.KeyParam != "" {
+		query := u.Query()
+		query.Set(c.KeyParam, c.Key)
+		u.RawQuery = query.Encode()
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if e != nil {
 		return nil, errors.New("cannot create provider request")
 	}
-	req.Header.Set("User-Agent", "PublicBus-DemoAdapter/1.0")
+	req.Header.Set("User-Agent", "PublicBus-GTFSRealtime/1.0")
+	if c.KeyHeader != "" {
+		req.Header.Set(c.KeyHeader, c.Key)
+	}
 	client := c.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	r, e := client.Do(req)
 	if e != nil {
-		return nil, errors.New("TransLink network request failed")
+		return nil, errors.New("GTFS realtime network request failed")
 	}
 	defer r.Body.Close()
 	if r.StatusCode != 200 {

@@ -33,6 +33,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /api/telemetry", a.mobile)
 	mux.HandleFunc("GET /api/driver/bootstrap", a.driverBootstrap)
 	mux.HandleFunc("GET /api/driver/departures", a.driverDepartures)
+	mux.HandleFunc("GET /api/driver/suggestion", a.driverSuggestion)
 	mux.HandleFunc("GET /api/driver/trip", a.driverTrip)
 	mux.HandleFunc("POST /api/driver/start", a.driverStart)
 	mux.HandleFunc("GET /api/driver/session/{id}", a.driverStatus)
@@ -47,7 +48,7 @@ func (a *App) mobileReporter(r *http.Request) (Reporter, bool) {
 	reporter, ok := a.reporters[id]
 	src, sourceOK := a.sources[reporter.SourceID]
 	hash := SecretHash(bearer)
-	return reporter, ok && reporter.Enabled && bearer != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(reporter.TokenHash)) == 1 && sourceOK && src.Enabled && src.Kind == "mobile"
+	return reporter, ok && reporter.Enabled && bearer != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(reporter.TokenHash)) == 1 && sourceOK && src.Enabled && src.RequireAssignment && ValidateSource(src, a.Environment) == nil
 }
 func (a *App) mobile(w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get("X-Device-ID")
@@ -74,14 +75,14 @@ func (a *App) mobile(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range b.Events {
 		v := &b.Events[i]
-		if v.Type != "vehicle_observation" || v.Position == nil || v.Position.VehicleID != reporter.VehicleID {
+		if v.Type != "vehicle_observation" || v.Position == nil {
 			http.Error(w, "vehicle not assigned to this device", 403)
 			return
 		}
 		var selected *Assignment
 		for j := range assignments {
 			x := &assignments[j]
-			if x.ReporterID == id && x.VehicleID == reporter.VehicleID && !v.ObservedAt.Before(x.ValidFrom) && v.ObservedAt.Before(x.ValidTo) {
+			if x.ReporterID == id && x.VehicleID == v.Position.VehicleID && !v.ObservedAt.Before(x.ValidFrom) && v.ObservedAt.Before(x.ValidTo) {
 				if selected != nil {
 					http.Error(w, "ambiguous vehicle assignment", 409)
 					return

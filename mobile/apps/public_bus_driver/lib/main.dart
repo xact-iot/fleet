@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:fleet_mobile/fleet_mobile.dart';
 import 'package:latlong2/latlong.dart';
 import 'driver_controller.dart';
@@ -40,6 +42,7 @@ class _DriverHomeState extends State<DriverHome> {
   DriverController? _controller;
   LocalState? _local;
   String? _error;
+  String _deviceId = '';
   bool _loading = true;
   @override
   void initState() {
@@ -50,6 +53,7 @@ class _DriverHomeState extends State<DriverHome> {
   Future<void> _restore() async {
     try {
       _local = await LocalState.open();
+      _deviceId = await _enrollments.deviceId();
       final enrolled = await _enrollments.load();
       if (enrolled != null) await _connect(enrolled, persist: false);
     } catch (e) {
@@ -111,7 +115,11 @@ class _DriverHomeState extends State<DriverHome> {
     }
     final c = _controller;
     if (c == null) {
-      return EnrollmentScreen(onConnect: _connect, initialError: _error);
+      return EnrollmentScreen(
+        onConnect: _connect,
+        initialError: _error,
+        deviceId: _deviceId,
+      );
     }
     return ListenableBuilder(
       listenable: c,
@@ -129,10 +137,12 @@ class _DriverHomeState extends State<DriverHome> {
 class EnrollmentScreen extends StatefulWidget {
   final Future<void> Function(Enrollment) onConnect;
   final String? initialError;
+  final String deviceId;
   const EnrollmentScreen({
     super.key,
     required this.onConnect,
     this.initialError,
+    this.deviceId = '',
   });
   @override
   State<EnrollmentScreen> createState() => _EnrollmentScreenState();
@@ -143,9 +153,8 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
   final _server = TextEditingController(
     text: const String.fromEnvironment('SERVER_URL'),
   );
-  final _device = TextEditingController(),
-      _token = TextEditingController(),
-      _driver = TextEditingController();
+  late final _device = TextEditingController(text: widget.deviceId);
+  final _token = TextEditingController(), _driver = TextEditingController();
   bool _busy = false;
   String? _error;
   @override
@@ -197,14 +206,35 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 16),
                 child: Text(
-                  'Use the device ID and enrollment token provided by your operator.',
+                  'Give your device ID to your operator to enroll this phone, then enter the token they provide.',
                 ),
               ),
-              _field(_driver, 'Driver ID'),
+              _field(_driver, 'Driver Name'),
               const SizedBox(height: 16),
               _field(_server, 'Server URL', keyboard: TextInputType.url),
               const SizedBox(height: 16),
-              _field(_device, 'Device ID'),
+              _field(
+                _device,
+                'Device ID',
+                helper:
+                    'Generated for this installation. Use an existing operator ID if supplied.',
+                suffix: IconButton(
+                  tooltip: 'Copy device ID',
+                  onPressed: _busy
+                      ? null
+                      : () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: _device.text.trim()),
+                          );
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('Device ID copied')),
+                            );
+                          }
+                        },
+                  icon: const Icon(Icons.copy),
+                ),
+              ),
               const SizedBox(height: 16),
               _field(_token, 'Enrollment token', secret: true),
               const SizedBox(height: 16),
@@ -228,6 +258,8 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
     String label, {
     bool secret = false,
     TextInputType? keyboard,
+    String? helper,
+    Widget? suffix,
   }) => TextFormField(
     controller: c,
     enabled: !_busy,
@@ -235,7 +267,12 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
     autocorrect: false,
     enableSuggestions: false,
     keyboardType: keyboard,
-    decoration: InputDecoration(labelText: label),
+    decoration: InputDecoration(
+      labelText: label,
+      helperText: helper,
+      helperMaxLines: 3,
+      suffixIcon: suffix,
+    ),
     validator: (v) =>
         v == null || v.trim().isEmpty ? '$label is required' : null,
   );
@@ -255,18 +292,140 @@ class PreparationScreen extends StatefulWidget {
 
 class _PreparationScreenState extends State<PreparationScreen> {
   late final _bus = TextEditingController(
-    text: widget.controller.bootstrap?['vehicle_id'] as String? ?? '',
+    text: widget.controller.local.pendingStart?['vehicle_id'] as String? ?? '',
   );
   late final _date = TextEditingController(
     text: widget.controller.bootstrap?['service_date'] as String? ?? '',
   );
-  String? _route, _error;
+  String? _route, _error, _suggestion, _dataset;
+  bool _routeEdited = false, _dateEdited = false, _departureEdited = false;
+  bool _ready = false, _gpsAvailable = false;
+  Timer? _suggestTimer;
   List<Map<String, dynamic>> _departures = [];
   Map<String, dynamic>? _choice, _geometry;
   bool _loading = false;
   int _request = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _ready = widget.controller.bootstrap != null;
+    _gpsAvailable = _hasFreshGps;
+    widget.controller.addListener(_controllerChanged);
+  }
+
+  bool get _hasFreshGps {
+    final p = widget.controller.position;
+    return p != null &&
+        p.accuracy <= 100 &&
+        DateTime.now().difference(p.timestamp).abs() <=
+            const Duration(minutes: 1);
+  }
+
+  void _controllerChanged() {
+    if (!mounted) return;
+    final becameReady = !_ready && widget.controller.bootstrap != null;
+    final gotGps = !_gpsAvailable && _hasFreshGps;
+    _ready = widget.controller.bootstrap != null;
+    _gpsAvailable = _hasFreshGps;
+    if ((becameReady || gotGps) &&
+        !_departureEdited &&
+        !widget.controller.busy &&
+        _bus.text.trim().isNotEmpty &&
+        widget.controller.local.pendingStart == null) {
+      _queueSuggestion();
+    }
+  }
+
+  void _queueSuggestion() {
+    _suggestTimer?.cancel();
+    ++_request; // Invalidate responses as soon as any field changes.
+    setState(() {
+      _choice = null;
+      _geometry = null;
+      _suggestion = null;
+      _error = null;
+      _loading = true;
+    });
+    _suggestTimer = Timer(const Duration(milliseconds: 400), () {
+      _suggestTimer = null;
+      unawaited(_infer());
+    });
+  }
+
+  Future<void> _infer() async {
+    final c = widget.controller;
+    final bus = _bus.text.trim();
+    if (!RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(bus) ||
+        c.bootstrap == null) {
+      if (_route != null && c.bootstrap != null) {
+        await _load();
+      } else if (mounted) {
+        setState(() => _loading = false);
+      }
+      return;
+    }
+    final request = ++_request;
+    setState(() => _loading = true);
+    try {
+      final result = await c.suggestTrip(
+        bus,
+        route: _routeEdited ? _route : null,
+        date: _dateEdited ? _date.text.trim() : null,
+      );
+      if (!mounted || request != _request) return;
+      final suggested = result['choice'] as Map<String, dynamic>?;
+      final trip = suggested?['trip'] as Map<String, dynamic>?;
+      setState(() {
+        _dataset = result['dataset_id'] as String;
+        if (!_dateEdited) _date.text = result['service_date'] as String;
+        if (!_routeEdited) {
+          _route = (trip?['route_id'] ?? result['route_id']) as String?;
+        }
+        _suggestion = result['reason'] as String;
+        _departures = [];
+      });
+      if (_route == null) return;
+      final rows = await c.departures(_route!, _date.text.trim());
+      if (!mounted || request != _request) return;
+      final available = rows
+          .where(
+            (r) =>
+                (r['end_at'] as int) + 7200000 >
+                DateTime.now().millisecondsSinceEpoch,
+          )
+          .toList();
+      Map<String, dynamic>? selected;
+      if (trip != null) {
+        for (final row in available) {
+          final ref = row['trip'] as Map<String, dynamic>;
+          if (ref['trip_id'] == trip['trip_id'] &&
+              ref['service_date'] == trip['service_date'] &&
+              ref['start_time'] == trip['start_time']) {
+            selected = row;
+            break;
+          }
+        }
+      }
+      setState(() => _departures = available);
+      if (selected != null) await _select(selected);
+    } catch (e) {
+      if (mounted && request == _request) {
+        setState(() {
+          _error = e.toString();
+          _suggestion = 'Suggestions unavailable. Choose a departure manually.';
+        });
+        if (_route != null) await _load();
+      }
+    } finally {
+      if (mounted && request == _request) setState(() => _loading = false);
+    }
+  }
+
   @override
   void dispose() {
+    widget.controller.removeListener(_controllerChanged);
+    _suggestTimer?.cancel();
     _bus.dispose();
     _date.dispose();
     super.dispose();
@@ -281,6 +440,7 @@ class _PreparationScreenState extends State<PreparationScreen> {
       _geometry = null;
       _error = null;
       _departures = [];
+      _dataset = widget.controller.bootstrap?['dataset_id'] as String?;
     });
     try {
       final rows = await widget.controller.departures(
@@ -317,7 +477,7 @@ class _PreparationScreenState extends State<PreparationScreen> {
     try {
       final geometry = await widget.controller.tripGeometry(
         choice['trip'] as Map<String, dynamic>,
-        widget.controller.bootstrap!['dataset_id'] as String,
+        _dataset ?? widget.controller.bootstrap!['dataset_id'] as String,
       );
       if (mounted && request == _request) setState(() => _geometry = geometry);
     } catch (e) {
@@ -333,11 +493,8 @@ class _PreparationScreenState extends State<PreparationScreen> {
     final locked = c.busy || c.local.pendingStart != null;
     final routes =
         (c.bootstrap?['routes'] as List?)?.cast<Map<String, dynamic>>() ?? [];
-    if (_date.text.isEmpty && c.bootstrap != null) {
+    if (!_dateEdited && _date.text.isEmpty && c.bootstrap != null) {
       _date.text = c.bootstrap!['service_date'] as String;
-    }
-    if (_bus.text.isEmpty && c.bootstrap != null) {
-      _bus.text = c.bootstrap!['vehicle_id'] as String;
     }
     return Scaffold(
       appBar: AppBar(
@@ -365,7 +522,7 @@ class _PreparationScreenState extends State<PreparationScreen> {
               e,
               onRetry: () async {
                 await c.sync();
-                if (c.local.pendingStart == null) await _load();
+                if (c.local.pendingStart == null) await _infer();
               },
             ),
           if (c.bootstrap == null && c.error == null)
@@ -373,10 +530,18 @@ class _PreparationScreenState extends State<PreparationScreen> {
           TextField(
             controller: _bus,
             enabled: !locked,
-            decoration: const InputDecoration(labelText: 'Bus ID'),
+            decoration: const InputDecoration(
+              labelText: 'Bus ID',
+              helperText: 'Enter the bus you will drive on this trip.',
+            ),
+            onChanged: (_) {
+              _departureEdited = false;
+              _queueSuggestion();
+            },
           ),
           const SizedBox(height: 16),
           DropdownButtonFormField<String>(
+            key: ValueKey('route/$_route'),
             initialValue: _route,
             isExpanded: true,
             decoration: const InputDecoration(labelText: 'Route'),
@@ -395,7 +560,9 @@ class _PreparationScreenState extends State<PreparationScreen> {
                 ? null
                 : (v) {
                     _route = v;
-                    _load();
+                    _routeEdited = true;
+                    _departureEdited = false;
+                    _queueSuggestion();
                   },
           ),
           const SizedBox(height: 16),
@@ -407,11 +574,21 @@ class _PreparationScreenState extends State<PreparationScreen> {
               labelText: 'Service date (YYYY-MM-DD)',
               suffixIcon: IconButton(
                 tooltip: 'Load departures',
-                onPressed: locked ? null : _load,
+                onPressed: locked
+                    ? null
+                    : () {
+                        _dateEdited = true;
+                        _departureEdited = false;
+                        _queueSuggestion();
+                      },
                 icon: const Icon(Icons.refresh),
               ),
             ),
-            onSubmitted: (_) => _load(),
+            onChanged: (_) {
+              _dateEdited = true;
+              _departureEdited = false;
+              _queueSuggestion();
+            },
           ),
           const SizedBox(height: 16),
           DropdownButtonFormField<Map<String, dynamic>>(
@@ -432,8 +609,35 @@ class _PreparationScreenState extends State<PreparationScreen> {
                   ),
                 )
                 .toList(),
-            onChanged: locked || _loading ? null : _select,
+            onChanged: locked || _loading
+                ? null
+                : (choice) {
+                    _departureEdited = true;
+                    _suggestTimer?.cancel();
+                    _suggestTimer = null;
+                    setState(() => _suggestion = null);
+                    unawaited(_select(choice));
+                  },
           ),
+          TextButton.icon(
+            onPressed: locked || _bus.text.trim().isEmpty
+                ? null
+                : () {
+                    _routeEdited = false;
+                    _dateEdited = false;
+                    _departureEdited = false;
+                    _queueSuggestion();
+                  },
+            icon: const Icon(Icons.auto_fix_high),
+            label: const Text('Suggest trip again'),
+          ),
+          if (_suggestion != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(
+                '$_suggestion Review or adjust the fields, then tap Start trip.',
+              ),
+            ),
           if (_loading)
             const Padding(
               padding: EdgeInsets.all(12),
@@ -478,7 +682,7 @@ class _PreparationScreenState extends State<PreparationScreen> {
             ),
           const SizedBox(height: 12),
           const Text(
-            'Choose a departure while parked. Bus ID must match this device’s enrollment.',
+            'Enter your bus ID while parked. Review the suggested trip or adjust any field, then tap Start trip. You can choose a different bus for each trip.',
           ),
         ],
       ),

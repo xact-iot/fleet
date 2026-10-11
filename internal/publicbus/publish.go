@@ -69,7 +69,7 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 	assignedBuses := map[string]string{}
 	for _, assignment := range a.assignments {
 		reporter, ok := a.reporters[assignment.ReporterID]
-		if !ok || !reporter.Enabled || !a.sources[reporter.SourceID].Enabled || reporter.VehicleID != assignment.VehicleID || now.Before(assignment.ValidFrom) || !now.Before(assignment.ValidTo) {
+		if !ok || !reporter.Enabled || !a.sources[reporter.SourceID].Enabled || now.Before(assignment.ValidFrom) || !now.Before(assignment.ValidTo) {
 			continue
 		}
 		ref, _, valid := arrivals.NormalizeTrip(d, assignment.Trip)

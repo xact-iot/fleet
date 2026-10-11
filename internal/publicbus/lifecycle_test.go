@@ -29,7 +29,7 @@ func lifecycleApp(t *testing.T) (*App, time.Time) {
 		t.Fatal(err)
 	}
 	ref := businput.TripRef{TripID: "t", RouteID: "r", ServiceDate: date}
-	if err := app.Bootstrap(ctx, Bootstrap{Sources: []Source{{ID: "phone", Kind: "mobile", Purpose: "production", Enabled: true, MaxAgeSeconds: 90}}, Reporters: []Reporter{{ID: "driver", SourceID: "phone", VehicleID: "bus1", TokenHash: SecretHash("secret"), Enabled: true}}, Assignments: []Assignment{{ID: "a1", VehicleID: "bus1", ReporterID: "driver", Trip: ref, ValidFrom: now.Add(-time.Hour), ValidTo: now.Add(4 * time.Hour)}}}); err != nil {
+	if err := app.Bootstrap(ctx, Bootstrap{Sources: []Source{{ID: "phone", RequireAssignment: true, Purpose: "production", Enabled: true, MaxAgeSeconds: 90}}, Reporters: []Reporter{{ID: "driver", SourceID: "phone", TokenHash: SecretHash("secret"), Enabled: true}}, Assignments: []Assignment{{ID: "a1", VehicleID: "bus1", ReporterID: "driver", Trip: ref, ValidFrom: now.Add(-time.Hour), ValidTo: now.Add(4 * time.Hour)}}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.Reload(ctx); err != nil {
@@ -164,7 +164,7 @@ func TestAssignmentsRequireUniqueTripInstanceAndCanonicalRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reporter := Reporter{ID: "driver2", SourceID: "phone", VehicleID: "bus2", TokenHash: SecretHash("second"), Enabled: true}
+	reporter := Reporter{ID: "driver2", SourceID: "phone", TokenHash: SecretHash("second"), Enabled: true}
 	if _, err = app.Store.Mutate(ctx, "system", "enroll", "enroll", state.Revision, "test", func(tx *sql.Tx, _ int64) (any, error) {
 		return nil, app.Store.SetValue(ctx, tx, "reporter", reporter.ID, reporter)
 	}); err != nil {
