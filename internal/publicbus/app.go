@@ -35,6 +35,7 @@ type App struct {
 	mu                                    sync.Mutex
 	configMu                              sync.Mutex // Serializes dispatcher and driver assignment mutations.
 	engine                                *arrivals.Engine
+	driverFollowers                       map[string]*driverFollower
 	sources                               map[string]Source
 	inputKeyHashes                        map[string]string
 	reporters                             map[string]Reporter

@@ -20,13 +20,14 @@ import (
 // Driver identification is a driver-entered name, audited against the
 // authenticated enrolled device. It is not an independent login credential.
 type driverSession struct {
-	ID         string     `json:"id"`
-	ReporterID string     `json:"reporter_id"`
-	DriverID   string     `json:"driver_id"`
-	DatasetID  string     `json:"dataset_id"`
-	Assignment Assignment `json:"assignment"`
-	StartedAt  time.Time  `json:"started_at"`
-	EndedAt    *time.Time `json:"ended_at,omitempty"`
+	ID         string           `json:"id"`
+	ReporterID string           `json:"reporter_id"`
+	DriverID   string           `json:"driver_id"`
+	DatasetID  string           `json:"dataset_id"`
+	Assignment Assignment       `json:"assignment"`
+	StartedAt  time.Time        `json:"started_at"`
+	EndedAt    *time.Time       `json:"ended_at,omitempty"`
+	Follow     *driverFollowRef `json:"follow,omitempty"`
 }
 type driverStartInput struct {
 	RequestID string           `json:"request_id"`
@@ -34,6 +35,7 @@ type driverStartInput struct {
 	VehicleID string           `json:"vehicle_id"`
 	DatasetID string           `json:"dataset_id"`
 	Trip      businput.TripRef `json:"trip"`
+	Follow    *driverFollowRef `json:"follow,omitempty"`
 }
 
 func driverJSON(w http.ResponseWriter, data any) {
@@ -98,13 +100,13 @@ func (a *App) driverBootstrap(w http.ResponseWriter, r *http.Request) {
 	var current *driverSession
 	now := time.Now()
 	for _, s := range sessions {
-		assignment, exists := a.assignments[s.Assignment.ID]
-		if s.ReporterID == reporter.ID && s.EndedAt == nil && exists && assignment.ReporterID == reporter.ID && assignment.VehicleID == s.Assignment.VehicleID && assignment.Trip.Key() == s.Assignment.Trip.Key() && now.Before(assignment.ValidTo) && (current == nil || s.StartedAt.After(current.StartedAt)) {
+		if a.driverSessionCurrentLocked(s, reporter.ID, now) && (current == nil || s.StartedAt.After(current.StartedAt)) {
 			copy := s
 			current = &copy
 		}
 	}
-	driverJSON(w, map[string]any{"dataset_id": d.ID, "service_date": now.In(zone).Format("2006-01-02"), "timezone": zone.String(), "source_id": reporter.SourceID, "routes": routes, "session": current, "report_interval_seconds": 10, "max_age_seconds": a.sources[reporter.SourceID].MaxAgeSeconds})
+	followSources := a.driverFollowSourcesLocked()
+	driverJSON(w, map[string]any{"dataset_id": d.ID, "service_date": now.In(zone).Format("2006-01-02"), "timezone": zone.String(), "source_id": reporter.SourceID, "routes": routes, "session": current, "report_interval_seconds": 10, "max_age_seconds": a.sources[reporter.SourceID].MaxAgeSeconds, "live_follow_enabled": a.driverFollowEnabled(), "live_follow_sources": followSources})
 }
 func (a *App) driverDepartures(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
@@ -181,7 +183,15 @@ func (a *App) driverStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input.DriverID = strings.TrimSpace(input.DriverID)
-	if !businput.Token.MatchString(input.RequestID) || input.DriverID == "" || len(input.DriverID) > 128 || !businput.Token.MatchString(input.VehicleID) || len(input.VehicleID) > 64 {
+	validBus := businput.Token.MatchString(input.VehicleID) && len(input.VehicleID) <= 64
+	if input.Follow != nil {
+		validBus = validFollowVehicle(input.VehicleID)
+		if !a.driverFollowEnabled() {
+			http.Error(w, "live follow requires a demo or test backend", 403)
+			return
+		}
+	}
+	if !businput.Token.MatchString(input.RequestID) || input.DriverID == "" || len(input.DriverID) > 128 || !validBus {
 		http.Error(w, "driver name and valid bus ID required", 400)
 		return
 	}
@@ -191,7 +201,7 @@ func (a *App) driverStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s, exists := sessions[input.RequestID]; exists {
-		if s.ReporterID != reporter.ID || s.DriverID != input.DriverID || s.DatasetID != input.DatasetID || s.Assignment.VehicleID != input.VehicleID || s.Assignment.Trip.Key() != input.Trip.Key() || s.Assignment.Trip.RouteID != input.Trip.RouteID {
+		if s.ReporterID != reporter.ID || s.DriverID != input.DriverID || s.DatasetID != input.DatasetID || s.Assignment.VehicleID != input.VehicleID || s.Assignment.Trip.Key() != input.Trip.Key() || s.Assignment.Trip.RouteID != input.Trip.RouteID || !sameDriverFollow(s.Follow, input.Follow) {
 			http.Error(w, "request ID reused", 409)
 			return
 		}
@@ -226,6 +236,16 @@ func (a *App) driverStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "trip window too long", 409)
 		return
 	}
+	for _, s := range sessions {
+		if a.driverSessionCurrentLocked(s, reporter.ID, now) {
+			http.Error(w, "end the current trip first", 409)
+			return
+		}
+	}
+	if input.Follow != nil {
+		a.driverFollowStartLocked(w, r, reporter, input, ref, now, until)
+		return
+	}
 	// A pre-authorized dispatcher assignment may be claimed by this device.
 	assignment := Assignment{ID: input.RequestID, VehicleID: input.VehicleID, ReporterID: reporter.ID, Trip: ref, ValidFrom: now, ValidTo: until}
 	for _, other := range a.assignments {
@@ -238,13 +258,6 @@ func (a *App) driverStart(w http.ResponseWriter, r *http.Request) {
 		}
 		if other.ReporterID == reporter.ID || other.VehicleID == input.VehicleID || a.Environment == "production" && other.Trip.Key() == ref.Key() {
 			http.Error(w, "bus or departure already assigned", 409)
-			return
-		}
-	}
-	for _, s := range sessions {
-		current, exists := a.assignments[s.Assignment.ID]
-		if s.ReporterID == reporter.ID && s.EndedAt == nil && exists && current.ReporterID == reporter.ID && current.VehicleID == s.Assignment.VehicleID && now.Before(current.ValidTo) && current.Trip.Key() == s.Assignment.Trip.Key() {
-			http.Error(w, "end the current trip first", 409)
 			return
 		}
 	}
@@ -296,6 +309,10 @@ func (a *App) driverStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.Follow != nil {
+		driverJSON(w, a.driverFollowStatusLocked(s, time.Now().UTC()))
+		return
+	}
 	now := time.Now()
 	status := "awaiting_position"
 	var delay *int
@@ -337,6 +354,10 @@ func (a *App) driverEnd(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.EndedAt != nil {
 		driverJSON(w, s)
+		return
+	}
+	if s.Follow != nil {
+		a.driverFollowEndLocked(w, r, s)
 		return
 	}
 	now := time.Now().UTC()

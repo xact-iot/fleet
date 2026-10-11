@@ -81,6 +81,16 @@ Candidates respect active calendars and exceptions, enabled routes, completion a
 
 **Start trip** creates or claims a dispatcher assignment for the Bus ID entered for this trip. It records driver name and a session; fresh GPS telemetry activates the live bus. Starts are allowed from two hours before departure until two hours after scheduled finish. A new assignment expires two hours after finish; claimed assignments retain dispatcher expiry. Conflicting vehicle/reporter assignments and duplicate production trip ownership are rejected.
 
+### Follow a live adapter bus (debug demo)
+
+For testing from another country, use a debug build against a backend with `PUBLIC_BUS_ENVIRONMENT=demo` or `test`. The adapter must be supplying vehicle positions through an enabled demo/test input source and its trip must resolve against the active static GTFS dataset. No provider-specific mobile credentials are needed; phone enrollment remains required.
+
+Enable **Follow live bus** on **Prepare trip**, enter the provider bus ID or its unique display number, and select **Live feed source** when multiple sources are available. Exact provider IDs take precedence over labels; ambiguous matches require a source or exact ID. The form fills the live trip's route, agency service date and original scheduled departure, including times after midnight. Every field stays editable. Review the preview and tap **Start trip**; looking up a bus alone starts nothing. Stale data disables starting until you refresh the suggestion after new feed data arrives.
+
+The trip screen shows **Demo · Following [source] bus [ID]** and follows adapter positions on each 10-second status poll. It never substitutes your physical phone/emulator coordinates. Provider observation timestamps are preserved; duplicate polls do not fabricate new observations. **Feed stale**, **Feed unavailable**, and **Bus started another trip** withdraw the live delay while retaining the last map position. A bus handover requires ending and starting a new session rather than silently changing the reviewed trip.
+
+Each follow session uses an isolated instance of the same route/progress/delay calculator. It does not publish synthetic phone telemetry, claim a live vehicle assignment, create duplicate dashboard buses, or complete the adapter's trip when ended. It tests the mobile workflow and common arrival calculation; real GPS permissions and the phone telemetry upload/outbox are exercised in normal mode. Follow sessions and pending start/end requests survive restart; current feed data rebuilds transient progress. Live follow is hidden in release/profile builds and the server rejects it in production environments. A normal phone session must be ended before starting a follow session.
+
 During the trip, a large header shows `1 min late`, `2 min early` or `On time`. The map follows the bus; dragging stops follow and the location button restores it. A small footer identifies route, destination and bus. End trip, GPS retry and connection retry are in the menu. Ending requires confirmation and stops reporting immediately.
 
 Schedule feedback comes from the existing server arrival engine. Stale, unmatched, inaccurate or off-route positions do not display old delay as a current estimate. Connection loss shows `Schedule unavailable`. Server completion stops reporting and shows `Trip complete`; use End trip to close the driver session before another trip.
@@ -104,12 +114,13 @@ All endpoints require `Authorization: Bearer <enrolled token>` and `X-Device-ID:
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/driver/bootstrap` | Enrolled source, agency timezone/date, enabled routes and current session (including its chosen bus) |
+| `GET /api/driver/live-bus?vehicle_id=...&source_id=...` | Debug-demo bus lookup by canonical ID or unique label; returns live trip choice, follow reference, original position/timestamp and freshness |
 | `GET /api/driver/suggestion?vehicle_id=...` | Read-only trip suggestion and its reason; optional `route_id`, `date`, and GPS `lat`, `lon`, `accuracy`, `observed_at` constraints/hints |
 | `GET /api/driver/departures?route_id=...&date=YYYY-MM-DD&offset=0` | Up to 100 selectable trip instances per page, GTFS times and epoch timestamps |
 | `GET /api/driver/trip?dataset_id=...&trip_id=...&date=...&start_time=...` | Selected trip shape and ordered stops; stop polyline fallback without a shape |
-| `POST /api/driver/start` | `{request_id, driver_id, vehicle_id, dataset_id, trip}`; creates/claims assignment and saves session |
-| `GET /api/driver/session/{id}` | Own session state, signed `delay_seconds` or null, confidence and observation time |
-| `POST /api/driver/session/{id}/end` | Idempotent close, assignment expiry, durable trip completion and RTDB retirement |
+| `POST /api/driver/start` | `{request_id, driver_id, vehicle_id, dataset_id, trip, follow?}`; creates/claims a normal assignment, or saves an isolated demo session when `follow={source_id,vehicle_id,trip}` is provided |
+| `GET /api/driver/session/{id}` | Own session state, signed `delay_seconds` or null, confidence and observation time; follow sessions include the adapter position and source freshness |
+| `POST /api/driver/session/{id}/end` | Idempotent close; normal trips expire assignments and complete/retire the trip, while follow sessions close only their demo session |
 
 Start/end are audited configuration mutations and increment revision; an open dispatcher widget may need refreshing before its next edit. Sessions use `config_value` kind `driver_session`. Assignments and completion watermarks retain their existing kinds. No migration or extra NATS permissions are needed. Only the owning enrolled device can read/end its session.
 

@@ -97,6 +97,9 @@ func (a *App) suggestDriverTripLocked(reporter Reporter, in driverSuggestionInpu
 	}
 	var previous *driverSession
 	for _, session := range sessions {
+		if session.Follow != nil {
+			continue
+		}
 		owner, exists := a.reporters[session.ReporterID]
 		if exists && owner.SourceID == reporter.SourceID && session.Assignment.VehicleID == in.VehicleID && session.EndedAt != nil && !session.EndedAt.After(now) && now.Sub(*session.EndedAt) <= 24*time.Hour && (previous == nil || session.EndedAt.After(*previous.EndedAt)) {
 			copy := session

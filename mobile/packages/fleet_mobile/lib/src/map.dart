@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -6,12 +7,16 @@ class FleetMap extends StatefulWidget {
   final List<LatLng> path;
   final List<LatLng> stops;
   final LatLng? position;
+
+  /// Degrees clockwise from north; null when the location source has no course.
+  final double? heading;
   final String userAgentPackageName, attribution;
   const FleetMap({
     super.key,
     required this.path,
     this.stops = const [],
     this.position,
+    this.heading,
     this.userAgentPackageName = 'com.fleettracking.mobile',
     this.attribution = '© OpenStreetMap contributors',
   });
@@ -22,9 +27,36 @@ class FleetMap extends StatefulWidget {
 class _FleetMapState extends State<FleetMap> {
   final _map = MapController();
   bool _ready = false, _follow = true;
+  double _heading = 0;
+  LatLng? _directionOrigin;
+
+  @override
+  void initState() {
+    super.initState();
+    _updateHeading();
+  }
+
+  void _updateHeading() {
+    final position = widget.position;
+    if (position == null) return;
+    final heading = widget.heading;
+    if (heading != null && heading.isFinite && heading >= 0 && heading <= 360) {
+      _heading = heading % 360;
+      _directionOrigin = position;
+    } else if (_directionOrigin != null &&
+        const Distance()(_directionOrigin!, position) >= 3) {
+      // Ignore small GPS jitter and retain the last course while stationary.
+      _heading = const Distance().bearing(_directionOrigin!, position) % 360;
+      _directionOrigin = position;
+    } else {
+      _directionOrigin ??= position;
+    }
+  }
+
   @override
   void didUpdateWidget(FleetMap oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _updateHeading();
     if (_ready &&
         _follow &&
         widget.position != null &&
@@ -100,10 +132,14 @@ class _FleetMapState extends State<FleetMap> {
                   point: widget.position!,
                   width: 42,
                   height: 42,
-                  child: const Icon(
-                    Icons.navigation,
-                    color: Color(0xff102f50),
-                    size: 38,
+                  rotate: false,
+                  child: Transform.rotate(
+                    angle: _heading * math.pi / 180,
+                    child: const Icon(
+                      Icons.navigation,
+                      color: Color(0xff102f50),
+                      size: 38,
+                    ),
                   ),
                 ),
             ],

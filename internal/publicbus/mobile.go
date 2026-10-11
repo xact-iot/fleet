@@ -34,6 +34,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /api/driver/bootstrap", a.driverBootstrap)
 	mux.HandleFunc("GET /api/driver/departures", a.driverDepartures)
 	mux.HandleFunc("GET /api/driver/suggestion", a.driverSuggestion)
+	mux.HandleFunc("GET /api/driver/live-bus", a.driverLiveBus)
 	mux.HandleFunc("GET /api/driver/trip", a.driverTrip)
 	mux.HandleFunc("POST /api/driver/start", a.driverStart)
 	mux.HandleFunc("GET /api/driver/session/{id}", a.driverStatus)

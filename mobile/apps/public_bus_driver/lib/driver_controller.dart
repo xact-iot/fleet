@@ -16,6 +16,7 @@ class DriverController extends ChangeNotifier {
   DateTime? _lastQueued, _lastObserved, _statusReceived;
   StreamSubscription<Position>? _gps;
   Timer? _timer;
+  bool followPreview = false;
   DriverController(
     this.api,
     this.enrollment,
@@ -33,6 +34,13 @@ class DriverController extends ChangeNotifier {
              ),
            );
   bool get hasTrip => local.session != null;
+  bool get following => local.session?['follow'] != null;
+  bool get canFollow => kDebugMode && bootstrap?['live_follow_enabled'] == true;
+  String get followLabel {
+    final follow = local.session?['follow'] as Map<String, dynamic>?;
+    return 'Demo · Following ${follow?['source_id']} bus ${follow?['vehicle_id']}';
+  }
+
   bool get ending => local.pendingEnd;
   bool get reporting =>
       hasTrip &&
@@ -45,16 +53,38 @@ class DriverController extends ChangeNotifier {
     if (status?['state'] == 'completed') return 'Trip complete';
     if (status?['state'] == 'assignment_ended') return 'Trip expired';
     if (status?['state'] == 'off_route') return 'Off route';
+    if (following) {
+      if (!connected) return 'Feed unavailable';
+      if (status?['state'] == 'stale') return 'Feed stale';
+      if (status?['state'] == 'trip_changed') return 'Bus started another trip';
+      if (status?['state'] == 'feed_unavailable') return 'Feed unavailable';
+      if (status?['state'] == 'follow_disabled') return 'Live follow disabled';
+    }
     final observed = DateTime.tryParse(status?['observed_at'] as String? ?? '');
     final freshFor = Duration(
-      seconds: (bootstrap?['max_age_seconds'] as int?) ?? 90,
+      seconds:
+          ((following ? status : bootstrap)?['max_age_seconds'] as int?) ?? 90,
     );
+    final now = DateTime.now();
+    final receiptAge = _statusReceived == null
+        ? Duration.zero
+        : now.difference(_statusReceived!);
+    final serverTime = following
+        ? DateTime.tryParse(status?['server_time'] as String? ?? '')
+        : null;
+    final observationAge = observed == null
+        ? freshFor
+        : (serverTime ?? now).difference(observed) +
+              (serverTime == null ? Duration.zero : receiptAge);
     if (!connected ||
         observed == null ||
         _statusReceived == null ||
-        DateTime.now().difference(_statusReceived!) > freshFor ||
-        DateTime.now().difference(observed) > freshFor ||
+        receiptAge > freshFor ||
+        observationAge > freshFor ||
         status?['delay_seconds'] == null) {
+      if (following && (receiptAge > freshFor || observationAge > freshFor)) {
+        return 'Feed stale';
+      }
       return 'Schedule unavailable';
     }
     final seconds = status!['delay_seconds'] as int;
@@ -64,6 +94,7 @@ class DriverController extends ChangeNotifier {
   }
 
   Future<void> initialize() async {
+    followPreview = following || local.pendingStart?['follow'] != null;
     try {
       bootstrap = await api.request('GET', '/api/driver/bootstrap');
       final remote = bootstrap!['session'] as Map<String, dynamic>?;
@@ -118,12 +149,14 @@ class DriverController extends ChangeNotifier {
   Future<void> _watchGps(bool active) async {
     await _gps?.cancel();
     _gps = null;
+    if (following || followPreview) return;
     await location.ensurePermission();
-    if (_disposed) return;
+    if (_disposed || following || followPreview) return;
     _gps = location
         .positions(reporting: active)
         .listen(
           (p) {
+            if (following || followPreview) return;
             position = p;
             gpsError = null;
             _notify();
@@ -140,6 +173,43 @@ class DriverController extends ChangeNotifier {
             _notify();
           },
         );
+  }
+
+  Future<void> setFollowPreview(bool enabled) async {
+    followPreview = enabled;
+    await _gps?.cancel();
+    _gps = null;
+    position = null;
+    gpsError = null;
+    if (!enabled && !following) await previewGps();
+    _notify();
+  }
+
+  Future<Map<String, dynamic>> liveBus(String vehicleId, {String? source}) =>
+      api.request(
+        'GET',
+        '/api/driver/live-bus',
+        query: {'vehicle_id': vehicleId.trim(), 'source_id': ?source},
+      );
+
+  void showFollowPosition(Map<String, dynamic> snapshot) {
+    if (!following && !followPreview) return;
+    final p = snapshot['position'] as Map<String, dynamic>?;
+    final at = DateTime.tryParse(snapshot['observed_at'] as String? ?? '');
+    if (p == null || at == null) return;
+    position = Position(
+      latitude: (p['lat'] as num).toDouble(),
+      longitude: (p['lon'] as num).toDouble(),
+      timestamp: at,
+      accuracy: (p['accuracy_m'] as num?)?.toDouble() ?? 0,
+      altitude: 0,
+      altitudeAccuracy: 0,
+      heading: (p['bearing_deg'] as num?)?.toDouble() ?? -1,
+      headingAccuracy: 0,
+      speed: (p['speed_mps'] as num?)?.toDouble() ?? 0,
+      speedAccuracy: 0,
+    );
+    _notify();
   }
 
   Future<Map<String, dynamic>> suggestTrip(
@@ -201,11 +271,20 @@ class DriverController extends ChangeNotifier {
   Future<void> start(
     String vehicleId,
     Map<String, dynamic> choice,
-    Map<String, dynamic> geometry,
-  ) async {
+    Map<String, dynamic> geometry, {
+    Map<String, dynamic>? follow,
+  }) async {
     if (busy || hasTrip) return;
     final bus = vehicleId.trim();
-    if (!RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(bus)) {
+    if (follow != null && (!canFollow || local.outbox.isNotEmpty)) {
+      error =
+          'Live follow needs a debug app, a demo backend and no pending GPS reports.';
+      _notify();
+      return;
+    }
+    if (follow == null
+        ? !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(bus)
+        : bus.isEmpty || bus.length > 256) {
       error =
           'Enter a valid bus ID using letters, digits, underscores or hyphens.';
       _notify();
@@ -215,13 +294,14 @@ class DriverController extends ChangeNotifier {
     error = null;
     _notify();
     try {
-      await location.ensurePermission();
+      if (follow == null) await location.ensurePermission();
       local.pendingStart ??= {
         'request_id': newRequestId(),
         'driver_id': enrollment.driverId,
         'vehicle_id': bus,
         'dataset_id': geometry['dataset_id'] ?? bootstrap!['dataset_id'],
         'trip': choice['trip'],
+        'follow': ?follow,
       };
       local.trip = geometry;
       await local
@@ -245,6 +325,12 @@ class DriverController extends ChangeNotifier {
         body: local.pendingStart,
       );
       local.session = session;
+      if (following) {
+        followPreview = true;
+        await _gps?.cancel();
+        _gps = null;
+        gpsError = null;
+      }
       local.pendingStart = null;
       if (session['ended_at'] != null) {
         local.session = null;
@@ -253,7 +339,8 @@ class DriverController extends ChangeNotifier {
       await local.save();
     } on ApiException catch (e) {
       // Definitive validation failures allow another departure to be selected.
-      if ([400, 403, 409].contains(e.status)) {
+      if ([400, 403, 409].contains(e.status) ||
+          e.status == 404 && local.pendingStart?['follow'] != null) {
         local.pendingStart = null;
         await local.save();
       }
@@ -287,7 +374,7 @@ class DriverController extends ChangeNotifier {
         await _resolveStart();
         if (reporting) await _watchGps(true);
       }
-      if (reporting && position != null) {
+      if (reporting && !following && position != null) {
         final p = position!;
         final now = DateTime.now();
         final assignment = local.session!['assignment'] as Map<String, dynamic>;
@@ -322,6 +409,8 @@ class DriverController extends ChangeNotifier {
         local.trip = null;
         local.pendingEnd = false;
         status = null;
+        followPreview = false;
+        position = null;
         await local.save();
         bootstrap = await api.request('GET', '/api/driver/bootstrap');
         await previewGps();
@@ -331,6 +420,7 @@ class DriverController extends ChangeNotifier {
           '/api/driver/session/${local.session!['id']}',
         );
         _statusReceived = DateTime.now();
+        if (following && !ending) showFollowPosition(status!);
         if (!reporting && _gps != null) {
           await _gps!.cancel();
           _gps = null;

@@ -300,6 +300,11 @@ class _PreparationScreenState extends State<PreparationScreen> {
   String? _route, _error, _suggestion, _dataset;
   bool _routeEdited = false, _dateEdited = false, _departureEdited = false;
   bool _ready = false, _gpsAvailable = false;
+  late bool _followMode =
+      widget.controller.local.pendingStart?['follow'] != null;
+  bool _followFresh = false;
+  String? _followSource;
+  Map<String, dynamic>? _follow;
   Timer? _suggestTimer;
   List<Map<String, dynamic>> _departures = [];
   Map<String, dynamic>? _choice, _geometry;
@@ -328,7 +333,7 @@ class _PreparationScreenState extends State<PreparationScreen> {
     final gotGps = !_gpsAvailable && _hasFreshGps;
     _ready = widget.controller.bootstrap != null;
     _gpsAvailable = _hasFreshGps;
-    if ((becameReady || gotGps) &&
+    if ((becameReady || gotGps && !_followMode) &&
         !_departureEdited &&
         !widget.controller.busy &&
         _bus.text.trim().isNotEmpty &&
@@ -344,6 +349,7 @@ class _PreparationScreenState extends State<PreparationScreen> {
       _choice = null;
       _geometry = null;
       _suggestion = null;
+      _followFresh = false;
       _error = null;
       _loading = true;
     });
@@ -356,7 +362,9 @@ class _PreparationScreenState extends State<PreparationScreen> {
   Future<void> _infer() async {
     final c = widget.controller;
     final bus = _bus.text.trim();
-    if (!RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(bus) ||
+    if ((_followMode
+            ? bus.isEmpty || bus.length > 256
+            : !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(bus)) ||
         c.bootstrap == null) {
       if (_route != null && c.bootstrap != null) {
         await _load();
@@ -368,11 +376,13 @@ class _PreparationScreenState extends State<PreparationScreen> {
     final request = ++_request;
     setState(() => _loading = true);
     try {
-      final result = await c.suggestTrip(
-        bus,
-        route: _routeEdited ? _route : null,
-        date: _dateEdited ? _date.text.trim() : null,
-      );
+      final result = _followMode
+          ? await c.liveBus(bus, source: _followSource)
+          : await c.suggestTrip(
+              bus,
+              route: _routeEdited ? _route : null,
+              date: _dateEdited ? _date.text.trim() : null,
+            );
       if (!mounted || request != _request) return;
       final suggested = result['choice'] as Map<String, dynamic>?;
       final trip = suggested?['trip'] as Map<String, dynamic>?;
@@ -383,8 +393,16 @@ class _PreparationScreenState extends State<PreparationScreen> {
           _route = (trip?['route_id'] ?? result['route_id']) as String?;
         }
         _suggestion = result['reason'] as String;
+        if (_followMode) {
+          _follow = result['follow'] as Map<String, dynamic>;
+          _followFresh = result['fresh'] == true;
+          if (!_followFresh) {
+            _suggestion = 'Feed stale. Refresh the suggestion before starting.';
+          }
+        }
         _departures = [];
       });
+      if (_followMode) c.showFollowPosition(result);
       if (_route == null) return;
       final rows = await c.departures(_route!, _date.text.trim());
       if (!mounted || request != _request) return;
@@ -407,13 +425,28 @@ class _PreparationScreenState extends State<PreparationScreen> {
           }
         }
       }
+      if (_followMode && selected == null && available.isNotEmpty) {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final eligible = available
+            .where((row) => (row['departure_at'] as int) - 7200000 <= now)
+            .toList();
+        eligible.sort(
+          (a, b) => ((a['departure_at'] as int) - now).abs().compareTo(
+            ((b['departure_at'] as int) - now).abs(),
+          ),
+        );
+        if (eligible.isNotEmpty) selected = eligible.first;
+      }
       setState(() => _departures = available);
       if (selected != null) await _select(selected);
     } catch (e) {
       if (mounted && request == _request) {
         setState(() {
           _error = e.toString();
-          _suggestion = 'Suggestions unavailable. Choose a departure manually.';
+          _suggestion = _followMode
+              ? 'Live bus unavailable. Check the bus ID and feed source, then retry.'
+              : 'Suggestions unavailable. Choose a departure manually.';
+          if (_followMode) _follow = null;
         });
         if (_route != null) await _load();
       }
@@ -493,6 +526,10 @@ class _PreparationScreenState extends State<PreparationScreen> {
     final locked = c.busy || c.local.pendingStart != null;
     final routes =
         (c.bootstrap?['routes'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+    final followSources =
+        (c.bootstrap?['live_follow_sources'] as List?)
+            ?.cast<Map<String, dynamic>>() ??
+        [];
     if (!_dateEdited && _date.text.isEmpty && c.bootstrap != null) {
       _date.text = c.bootstrap!['service_date'] as String;
     }
@@ -527,12 +564,61 @@ class _PreparationScreenState extends State<PreparationScreen> {
             ),
           if (c.bootstrap == null && c.error == null)
             const LinearProgressIndicator(),
+          if (c.canFollow)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Follow live bus'),
+              subtitle: const Text(
+                'Demo: follow adapter positions instead of phone GPS.',
+              ),
+              value: _followMode,
+              onChanged: locked
+                  ? null
+                  : (enabled) {
+                      setState(() {
+                        _followMode = enabled;
+                        _follow = null;
+                        _followFresh = false;
+                        _routeEdited = false;
+                        _dateEdited = false;
+                        _departureEdited = false;
+                      });
+                      unawaited(c.setFollowPreview(enabled));
+                      _queueSuggestion();
+                    },
+            ),
+          if (_followMode && followSources.length > 1)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: DropdownButtonFormField<String>(
+                initialValue: _followSource,
+                decoration: const InputDecoration(
+                  labelText: 'Live feed source',
+                ),
+                items: followSources
+                    .map(
+                      (s) => DropdownMenuItem(
+                        value: s['id'] as String,
+                        child: Text(s['name'] as String),
+                      ),
+                    )
+                    .toList(),
+                onChanged: locked
+                    ? null
+                    : (source) {
+                        _followSource = source;
+                        _queueSuggestion();
+                      },
+              ),
+            ),
           TextField(
             controller: _bus,
             enabled: !locked,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: 'Bus ID',
-              helperText: 'Enter the bus you will drive on this trip.',
+              helperText: _followMode
+                  ? 'Enter a live adapter bus ID or its unique display number.'
+                  : 'Enter the bus you will drive on this trip.',
             ),
             onChanged: (_) {
               _departureEdited = false;
@@ -659,13 +745,23 @@ class _PreparationScreenState extends State<PreparationScreen> {
                 ),
               ),
             ),
-          if (c.gpsError != null) Notice(c.gpsError!, onRetry: c.retryGps),
+          if (!_followMode && c.gpsError != null)
+            Notice(c.gpsError!, onRetry: c.retryGps),
           const SizedBox(height: 16),
           FilledButton.icon(
             onPressed:
-                locked || _choice == null || _geometry == null || _loading
+                locked ||
+                    _choice == null ||
+                    _geometry == null ||
+                    _loading ||
+                    _followMode && (!_followFresh || _follow == null)
                 ? null
-                : () => c.start(_bus.text, _choice!, _geometry!),
+                : () => c.start(
+                    _followMode ? _follow!['vehicle_id'] as String : _bus.text,
+                    _choice!,
+                    _geometry!,
+                    follow: _followMode ? _follow : null,
+                  ),
             icon: const Icon(Icons.play_arrow),
             label: Text(
               c.local.pendingStart != null
@@ -708,6 +804,7 @@ Widget buildMap(Map<String, dynamic> geometry, DriverController c) => FleetMap(
   position: c.position == null
       ? null
       : LatLng(c.position!.latitude, c.position!.longitude),
+  heading: c.position?.heading,
 );
 
 class TripScreen extends StatelessWidget {
@@ -718,7 +815,11 @@ class TripScreen extends StatelessWidget {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('End this trip?'),
-        content: const Text('Position reporting will stop.'),
+        content: Text(
+          controller.following
+              ? 'Live following will stop. The adapter bus will keep running.'
+              : 'Position reporting will stop.',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -755,7 +856,8 @@ class TripScreen extends StatelessWidget {
                 value: 'retry',
                 child: Text('Retry connection'),
               ),
-              const PopupMenuItem(value: 'gps', child: Text('Retry GPS')),
+              if (!c.following)
+                const PopupMenuItem(value: 'gps', child: Text('Retry GPS')),
               PopupMenuItem(
                 value: 'end',
                 enabled: !c.busy && !c.ending,
@@ -781,16 +883,33 @@ class TripScreen extends StatelessWidget {
         ),
         body: Column(
           children: [
+            if (c.following)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
+                color: const Color(0xffffedc9),
+                child: Text(
+                  c.followLabel,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
             if (c.ending)
               Notice(
-                'Trip ended on this phone. Waiting for server confirmation (${c.local.outbox.length} reports pending).',
+                c.following
+                    ? 'Live following stopped. Waiting for server confirmation.'
+                    : 'Trip ended on this phone. Waiting for server confirmation (${c.local.outbox.length} reports pending).',
                 onRetry: c.sync,
               )
             else if (c.gpsError != null)
               Notice(c.gpsError!, onRetry: c.retryGps)
             else if (!c.connected || c.error != null)
               Notice(
-                'Connection unavailable · ${c.local.outbox.length} positions saved',
+                c.following
+                    ? 'Feed connection unavailable. Last bus position retained.'
+                    : 'Connection unavailable · ${c.local.outbox.length} positions saved',
                 onRetry: c.sync,
               ),
             Expanded(
