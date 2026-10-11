@@ -1,0 +1,5 @@
+{
+  "spoken_text": "When connectivity drops, the driver app queues reports for retry. Outdated positions stop supplying live estimates, keeping public information honest about what is known.",
+  "voice": "en-GB-RyanNeural",
+  "rate": "+5%"
+}

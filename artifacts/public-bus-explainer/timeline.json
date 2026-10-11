@@ -1,0 +1,137 @@
+[
+  {
+    "start_seconds": 0,
+    "duration_seconds": 10.041666666666666,
+    "kind": "hero",
+    "chapter": "XACT BUS",
+    "title": [
+      "Every bus.",
+      "A clearer picture."
+    ],
+    "body": [
+      "Practical transport information",
+      "for municipalities and their communities."
+    ],
+    "voice": "A better bus service begins with a clearer picture. XACT Bus connects drivers, operators, and passengers through live transport information."
+  },
+  {
+    "start_seconds": 10.041666666666666,
+    "duration_seconds": 10.375,
+    "kind": "cost",
+    "chapter": "01 / A LOW-COST START",
+    "title": [
+      "Start with the phones",
+      "you already have."
+    ],
+    "body": [
+      "Android phone-based tracking",
+      "A small pilot. Room to grow."
+    ],
+    "voice": "Use existing Android phones for tracking. A low-cost starting point helps municipalities begin with a small pilot, then extend coverage as budgets allow."
+  },
+  {
+    "start_seconds": 20.416666666666664,
+    "duration_seconds": 10.375,
+    "kind": "prepare",
+    "chapter": "02 / SIMPLE FOR DRIVERS",
+    "title": [
+      "Enter the bus.",
+      "Review. Start."
+    ],
+    "body": [
+      "Suggested route, date and departure",
+      "Editable fields. A deliberate start."
+    ],
+    "voice": "Drivers enter their bus number. The app suggests the route, date, and scheduled departure. They can make adjustments, then tap Start trip."
+  },
+  {
+    "start_seconds": 30.791666666666664,
+    "duration_seconds": 11.166666666666666,
+    "kind": "drive",
+    "chapter": "03 / TRACK THE TRIP",
+    "title": [
+      "Know your position.",
+      "Know your timing."
+    ],
+    "body": [
+      "A map that follows the bus",
+      "Direction of travel and early / late feedback"
+    ],
+    "voice": "During the trip, the mobile map follows the bus. A directional arrow shows its course, while clear feedback shows whether service is early, on time, or late."
+  },
+  {
+    "start_seconds": 41.95833333333333,
+    "duration_seconds": 10.541666666666666,
+    "kind": "operations",
+    "chapter": "04 / VISIBILITY FOR OPERATORS",
+    "title": [
+      "See your service",
+      "as it moves."
+    ],
+    "body": [
+      "Buses, routes and stops in one view",
+      "Fresh positions support daily decisions."
+    ],
+    "voice": "Operators see buses, routes, and stops on a shared map. Fresh location updates help them understand where service is running and where attention may be needed."
+  },
+  {
+    "start_seconds": 52.49999999999999,
+    "duration_seconds": 12.583333333333334,
+    "kind": "public",
+    "chapter": "05 / INFORMATION FOR PASSENGERS",
+    "title": [
+      "Give passengers",
+      "useful answers."
+    ],
+    "body": [
+      "Routes, destinations and arrival times",
+      "Published through a configured dashboard"
+    ],
+    "voice": "Passengers can see routes, destinations, bus identifiers, and arrival times through a configured municipal information dashboard. Live estimates and scheduled times are clearly distinguished."
+  },
+  {
+    "start_seconds": 65.08333333333333,
+    "duration_seconds": 11.416666666666666,
+    "kind": "manage",
+    "chapter": "06 / FIT YOUR LOCAL SERVICE",
+    "title": [
+      "Your routes.",
+      "Your timetable."
+    ],
+    "body": [
+      "Import GTFS or maintain schedules manually",
+      "Manage stops, phones and assignments."
+    ],
+    "voice": "Import standard G T F S schedules, or maintain routes, stops, and schedules manually. Enroll driver phones and manage trip assignments from the operator tools."
+  },
+  {
+    "start_seconds": 76.5,
+    "duration_seconds": 11.208333333333334,
+    "kind": "resilience",
+    "chapter": "07 / CLEAR ABOUT DATA QUALITY",
+    "title": [
+      "Keep information",
+      "trustworthy."
+    ],
+    "body": [
+      "Offline reports queue for retry",
+      "Stale positions lose their live estimate."
+    ],
+    "voice": "When connectivity drops, the driver app queues reports for retry. Outdated positions stop supplying live estimates, keeping public information honest about what is known."
+  },
+  {
+    "start_seconds": 87.70833333333333,
+    "duration_seconds": 15.125,
+    "kind": "close",
+    "chapter": "XACT BUS / NEXT STEP",
+    "title": [
+      "Start with one route.",
+      "Build from there."
+    ],
+    "body": [
+      "A practical pilot for your municipality",
+      "Tracking. Operations. Public information."
+    ],
+    "voice": "Start with one route. Demonstrate the value, then grow. Budget for phones, mobile data, hosting, setup, and support. XACT Bus brings practical visibility to everyday public transport."
+  }
+]

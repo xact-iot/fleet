@@ -1,0 +1,44 @@
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/home/james/projects/fleet-tracking/artifacts/public-bus-explainer/xact-bus-explainer-v2.mp4':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomiso2avc1mp41
+    encoder         : Lavf61.1.100
+  Duration: 00:01:42.83, start: 0.000000, bitrate: 358 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 1920x1080, 188 kb/s, 24 fps, 24 tbr, 12288 tbn (default)
+      Metadata:
+        handler_name    : VideoHandler
+        vendor_id       : [0][0][0][0]
+        encoder         : Lavc61.3.100 libx264
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, mono, fltp, 165 kb/s (default)
+      Metadata:
+        handler_name    : SoundHandler
+        vendor_id       : [0][0][0][0]
+Stream mapping:
+  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))
+  Stream #0:1 -> #0:1 (aac (native) -> pcm_s16le (native))
+Press [q] to stop, [?] for help
+Output #0, null, to 'pipe:':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomiso2avc1mp41
+    encoder         : Lavf61.1.100
+  Stream #0:0(und): Video: wrapped_avframe, yuv420p(progressive), 1920x1080, q=2-31, 200 kb/s, 24 fps, 24 tbn (default)
+      Metadata:
+        handler_name    : VideoHandler
+        vendor_id       : [0][0][0][0]
+        encoder         : Lavc61.3.100 wrapped_avframe
+  Stream #0:1(und): Audio: pcm_s16le, 48000 Hz, mono, s16, 768 kb/s (default)
+      Metadata:
+        handler_name    : SoundHandler
+        vendor_id       : [0][0][0][0]
+        encoder         : Lavc61.3.100 pcm_s16le
+frame=  404 fps=0.0 q=-0.0 size=N/A time=00:00:16.83 bitrate=N/A speed=33.7x    
+frame=  822 fps=821 q=-0.0 size=N/A time=00:00:34.25 bitrate=N/A speed=34.2x    
+frame= 1107 fps=737 q=-0.0 size=N/A time=00:00:46.12 bitrate=N/A speed=30.7x    
+frame= 1401 fps=700 q=-0.0 size=N/A time=00:00:58.37 bitrate=N/A speed=29.2x    
+frame= 1748 fps=699 q=-0.0 size=N/A time=00:01:12.83 bitrate=N/A speed=29.1x    
+frame= 2082 fps=693 q=-0.0 size=N/A time=00:01:26.75 bitrate=N/A speed=28.9x    
+[out#0/null @ 0x1581f880] video:1060KiB audio:9634KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown
+frame= 2468 fps=707 q=-0.0 Lsize=N/A time=00:01:42.82 bitrate=N/A speed=29.4x    

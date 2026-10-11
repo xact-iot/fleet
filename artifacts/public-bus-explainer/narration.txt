@@ -1,0 +1,17 @@
+A better bus service begins with a clearer picture. XACT Bus connects drivers, operators, and passengers through live transport information.
+
+Use existing Android phones for tracking. A low-cost starting point helps municipalities begin with a small pilot, then extend coverage as budgets allow.
+
+Drivers enter their bus number. The app suggests the route, date, and scheduled departure. They can make adjustments, then tap Start trip.
+
+During the trip, the mobile map follows the bus. A directional arrow shows its course, while clear feedback shows whether service is early, on time, or late.
+
+Operators see buses, routes, and stops on a shared map. Fresh location updates help them understand where service is running and where attention may be needed.
+
+Passengers can see routes, destinations, bus identifiers, and arrival times through a configured municipal information dashboard. Live estimates and scheduled times are clearly distinguished.
+
+Import standard G T F S schedules, or maintain routes, stops, and schedules manually. Enroll driver phones and manage trip assignments from the operator tools.
+
+When connectivity drops, the driver app queues reports for retry. Outdated positions stop supplying live estimates, keeping public information honest about what is known.
+
+Start with one route. Demonstrate the value, then grow. Budget for phones, mobile data, hosting, setup, and support. XACT Bus brings practical visibility to everyday public transport.
