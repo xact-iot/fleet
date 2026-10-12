@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"html"
 	"maps"
 	"slices"
 	"sort"
@@ -112,49 +111,24 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 		}
 		groups := map[string]map[string]any{"meta": {"lat": st.Lat, "lon": st.Lon, "name": label, "agency_name": agency, "stop_id": stop, "stop_code": st.Code, "online": true}, "status": {"active": false, "message": "No arrivals in the next 2 hours"}}
 		var fragment strings.Builder
-		active := []int{}
+		hasActiveRoute := false
 		real := false
 		sort.Slice(indices, func(i, j int) bool { return a.slots[indices[i]].Number < a.slots[indices[j]].Number })
 		for _, i := range indices {
 			slot := a.slots[i]
 			route := d.Routes[slot.RouteID]
-			routeName := route.Name()
+			heading := route.Name()
 			if o := a.routeOverrides[slot.RouteID]; o.Name != "" {
-				routeName = o.Name
+				heading = o.Name
 			}
-			if agency := d.Agencies[route.AgencyID].Name; agency != "" {
-				routeName = agency + " · " + routeName
-			}
-			g := map[string]any{"route_id": slot.RouteID, "name": routeName, "active": slot.Active}
 			arr := boards[stop][slot.RouteID]
 			if slot.Active {
-				active = append(active, slot.Number)
+				hasActiveRoute = true
 			}
+			var routeHTML strings.Builder
 			for n := 1; n <= 3; n++ {
-				prefix := fmt.Sprintf("arrival%d_", n)
-				g[prefix+"minutes"] = -1
-				g[prefix+"valid"] = false
-				g[prefix+"at"] = int64(0)
-				g[prefix+"source"] = ""
-				g[prefix+"destination"] = ""
-				g[prefix+"delay_seconds"] = 0
-				g[prefix+"confidence"] = "scheduled"
-				g[prefix+"observed_at"] = int64(0)
 				if slot.Active && len(arr) >= n {
 					v := arr[n-1]
-					// The timestamp remains exact. The published countdown is a
-					// five-minute approximation to avoid rewriting thousands of
-					// stops every minute while maps are open.
-					g[prefix+"minutes"] = v.Minutes
-					g[prefix+"valid"] = true
-					g[prefix+"at"] = v.At.UnixMilli()
-					g[prefix+"source"] = v.Source
-					g[prefix+"destination"] = v.Destination
-					g[prefix+"delay_seconds"] = v.Delay
-					g[prefix+"confidence"] = v.Confidence
-					if !v.ObservedAt.IsZero() {
-						g[prefix+"observed_at"] = v.ObservedAt.UnixMilli()
-					}
 					real = real || v.Source != "scheduled"
 					when := v.At.In(zone).Format("15:04")
 					busName := strings.TrimSpace(v.VehicleLabel)
@@ -164,22 +138,22 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 					if busName == "" && v.Source == "scheduled" {
 						busName = assignedBuses[v.TripID]
 					}
-					busText := ""
-					if busName != "" {
-						busText = " · " + html.EscapeString(busName)
-					}
-					fmt.Fprintf(&fragment, `<div>%s <small>%s · %s%s</small></div>`, when, html.EscapeString(v.Destination), html.EscapeString(v.Source), busText)
+					writeArrivalHTML(&routeHTML, arrivalDestination(route, v.Destination), when, busName, v.Source)
 				}
 			}
-			groups[fmt.Sprintf("route%d", slot.Number)] = g
+			if routeHTML.Len() > 0 {
+				if heading == "" {
+					heading = slot.RouteID
+				}
+				writeRouteHTML(&fragment, heading, routeHTML.String())
+			}
 		}
 		arrivalsHTML := ""
 		if fragment.Len() > 0 {
-			arrivalsHTML = `<section style="font:inherit;color:inherit;padding:8px">` + fragment.String() + "</section>"
+			arrivalsHTML = `<section style="font:inherit;line-height:1.4;color:inherit;display:flex;flex-direction:column;gap:12px;padding:8px;box-sizing:border-box">` + fragment.String() + "</section>"
 		}
-		groups["status"]["active"] = len(active) > 0
+		groups["status"]["active"] = hasActiveRoute
 		groups["status"]["eta_precision_minutes"] = 5
-		groups["status"]["active_route_slots"] = joinInts(active)
 		groups["status"]["realtime_available"] = real
 		groups["status"]["stale"] = !real
 		groups["display"] = map[string]any{"arrivals_html": arrivalsHTML}
@@ -246,14 +220,6 @@ func (a *App) busSnapshots(now time.Time) []snapshot {
 	return out
 }
 
-func joinInts(v []int) string {
-	s := make([]string, len(v))
-	for i, n := range v {
-		s[i] = fmt.Sprint(n)
-	}
-	return strings.Join(s, ",")
-}
-
 // changedSnapshotGroups sends only changed tags after a previously acknowledged
 // snapshot. XACT ingest accepts partial groups and preserves the other tags.
 func changedSnapshotGroups(previous snapshot, next snapshot) map[string]map[string]any {
@@ -281,37 +247,6 @@ func snapshotRefreshAfter(v snapshot) int64 {
 	digest := sha256.Sum256([]byte(v.Type + "/" + v.ID))
 	jitter := int64(binary.BigEndian.Uint16(digest[:2])) * int64(6*time.Hour/time.Millisecond) / 65536
 	return int64((6*time.Hour)/time.Millisecond) + jitter
-}
-
-// Keep countdown values until this stop's five-minute refresh slot. Exact
-// arrival timestamps, validity and realtime changes still publish immediately.
-func holdStopCountdowns(previous snapshot, next *snapshot, now time.Time) {
-	if next.Type != stopDeviceType || next.Groups["meta"]["online"] == false {
-		return
-	}
-	digest := sha256.Sum256([]byte(next.ID))
-	if now.Unix()/60%5 == int64(digest[0]%5) {
-		return
-	}
-	for group, tags := range next.Groups {
-		if !strings.HasPrefix(group, "route") {
-			continue
-		}
-		old := previous.Groups[group]
-		for n := 1; n <= 3; n++ {
-			prefix := fmt.Sprintf("arrival%d_", n)
-			minutes := prefix + "minutes"
-			priorMinutes, exists := old[minutes]
-			if !exists {
-				continue
-			}
-			priorAt, _ := json.Marshal(old[prefix+"at"])
-			nextAt, _ := json.Marshal(tags[prefix+"at"])
-			if bytes.Equal(priorAt, nextAt) && old[prefix+"valid"] == tags[prefix+"valid"] {
-				tags[minutes] = priorMinutes
-			}
-		}
-	}
 }
 
 func (a *App) Publish(ctx context.Context, now time.Time) error {
@@ -360,19 +295,18 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 					snapshots = append(snapshots, v)
 					continue
 				}
+				if v.Type == stopDeviceType {
+					for group := range v.Groups {
+						if strings.HasPrefix(group, "route") {
+							delete(v.Groups, group)
+						}
+					}
+					delete(v.Groups["status"], "active_route_slots")
+				}
 				v.Groups["meta"]["online"] = v.Type == stopDeviceType
 				v.Groups["status"]["active"] = false
 				v.Groups["status"]["stale"] = true
 				v.Groups["display"] = map[string]any{"arrivals_html": ""}
-				for name, g := range v.Groups {
-					if strings.HasPrefix(name, "route") {
-						g["active"] = false
-						for n := 1; n <= 3; n++ {
-							g[fmt.Sprintf("arrival%d_valid", n)] = false
-							g[fmt.Sprintf("arrival%d_minutes", n)] = -1
-						}
-					}
-				}
 				snapshots = append(snapshots, v)
 			}
 		}
@@ -423,9 +357,6 @@ func (a *App) publishSnapshot(ctx context.Context, v snapshot, now time.Time, st
 	ack, previousHash, previousJSON, last := record.ack, record.hash, record.desired, record.at
 	var previous snapshot
 	previousOK := exists && json.Unmarshal([]byte(previousJSON), &previous) == nil
-	if previousOK && ack == previousHash {
-		holdStopCountdowns(previous, &v, now)
-	}
 	raw, _ := json.Marshal(v)
 	hash := businput.Hash(v)
 	refresh := !exists || now.UnixMilli()-last >= snapshotRefreshAfter(v)

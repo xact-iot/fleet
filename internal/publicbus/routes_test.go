@@ -78,8 +78,8 @@ func TestRoutesAndStopsBuildFromActiveDatasetAndReloadOverrides(t *testing.T) {
 						!strings.Contains(item.Groups["meta"]["name"].(string), "Alpha Transit") {
 						t.Fatalf("stop agency tags: %#v", item.Groups["meta"])
 					}
-					if route := item.Groups["route1"]; route != nil && !strings.Contains(route["name"].(string), "Transit ·") && !strings.Contains(route["name"].(string), "Bus ·") {
-						t.Fatalf("stop route name lacks agency: %#v", route)
+					if _, exists := item.Groups["route1"]; exists {
+						t.Fatalf("legacy route group should not be published: %#v", item.Groups["route1"])
 					}
 				}
 			}

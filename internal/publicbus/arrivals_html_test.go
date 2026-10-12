@@ -12,7 +12,7 @@ import (
 	"fleet-tracking/internal/gtfs"
 )
 
-func TestStopHTMLContainsOnlyTimestampedArrivals(t *testing.T) {
+func TestStopHTMLGroupsTimestampedArrivalsByRoute(t *testing.T) {
 	zone, err := time.LoadLocation("America/Vancouver")
 	if err != nil {
 		t.Fatal(err)
@@ -55,16 +55,31 @@ func TestStopHTMLContainsOnlyTimestampedArrivals(t *testing.T) {
 			if len(snapshots) != 1 {
 				t.Fatalf("expected one stop, got %d snapshots", len(snapshots))
 			}
-			want := ""
-			if scenario == "arrivals" {
-				want = `<section style="font:inherit;color:inherit;padding:8px">` +
-					`<div>05:50 <small>17 Oak/To Marine Dr Station · scheduled</small></div>` +
-					`<div>06:05 <small>17 Oak/To Marine Dr Station · scheduled</small></div>` +
-					`<div>06:20 <small>17 Oak/To Marine Dr Station · scheduled</small></div>` +
-					`<div>06:10 <small>99 &lt;Other&gt; &amp; destination · scheduled</small></div></section>`
+			got := snapshots[0].Groups["display"]["arrivals_html"].(string)
+			if scenario != "arrivals" {
+				if got != "" {
+					t.Fatalf("expected empty HTML, got %s", got)
+				}
+				return
 			}
-			if got := snapshots[0].Groups["display"]["arrivals_html"]; got != want {
-				t.Fatalf("arrival HTML:\ngot  %s\nwant %s", got, want)
+			if strings.Count(got, "<h3 ") != 2 || strings.Count(got, ">017 Oak</h3>") != 1 || strings.Count(got, ">099 Other</h3>") != 1 {
+				t.Fatalf("expected one heading per route with arrivals, got %s", got)
+			}
+			if !strings.HasPrefix(got, `<section style="font:inherit;line-height:1.4;color:inherit;`) || !strings.Contains(got, "background:#f3f8fb;color:#19394a;") {
+				t.Fatalf("expected theme-colored headings and dark text on light cards, got %s", got)
+			}
+			for _, want := range []string{">05:50</div>", ">06:05</div>", ">06:20</div>", ">06:10</div>", ">To Marine Dr Station</div>", "&lt;Other&gt; &amp; destination", ">Scheduled</div>"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q in %s", want, got)
+				}
+			}
+			for _, unwanted := range []string{"06:35", "17 Oak/To", ">N15 Cambie</h3>", "Transit agency", "Lost property", "No arrivals", "<Other>", "Bus </div>"} {
+				if strings.Contains(got, unwanted) {
+					t.Errorf("unexpected %q in %s", unwanted, got)
+				}
+			}
+			if strings.Index(got, ">017 Oak</h3>") > strings.Index(got, ">05:50</div>") || strings.Index(got, ">06:20</div>") > strings.Index(got, ">099 Other</h3>") || strings.Index(got, ">099 Other</h3>") > strings.Index(got, ">06:10</div>") {
+				t.Fatalf("headings and arrivals are out of route order: %s", got)
 			}
 		})
 	}
@@ -163,14 +178,65 @@ func TestStopHTMLIncludesBusForMatchingTrip(t *testing.T) {
 					got = snapshot.Groups["display"]["arrivals_html"].(string)
 				}
 			}
-			want := "Terminal · " + scenario.wantSource
-			if scenario.wantBus != "" {
-				want += " · " + scenario.wantBus
+			wantSource := map[string]string{"scheduled": "Scheduled", "estimated": "Live estimate", "realtime": "Live prediction"}[scenario.wantSource]
+			if !strings.Contains(got, ">Terminal</div>") || !strings.Contains(got, ">"+wantSource+"</div>") {
+				t.Fatalf("missing destination or %q source in %s", wantSource, got)
 			}
-			want += "</small></div>"
-			if !strings.Contains(got, want) {
-				t.Fatalf("want arrival containing %q, got %q", want, got)
+			if scenario.wantBus != "" {
+				bus := scenario.wantBus
+				if !strings.HasPrefix(bus, "Bus ") {
+					bus = "Bus " + bus
+				}
+				if !strings.Contains(got, ">"+bus+"</div>") {
+					t.Fatalf("missing bus %q in %s", bus, got)
+				}
+				if !strings.Contains(got, `>Terminal</div><div style="font-size:0.85em;color:#596b75;overflow-wrap:anywhere">`+bus+`</div></div><div style="flex-shrink:0;text-align:right">`) {
+					t.Fatalf("bus %q must appear beneath the destination in the left column: %s", bus, got)
+				}
+			} else if strings.Contains(got, ">Bus ") || strings.Contains(got, "Wrong bus") {
+				t.Fatalf("unexpected bus in %s", got)
 			}
 		})
+	}
+}
+
+func TestArrivalDestinationRetainsDistinctDestinations(t *testing.T) {
+	route := gtfs.Route{ShortName: "017", LongName: "Oak"}
+	for _, example := range []struct{ headsign, want string }{
+		{"017 Oak/To Marine Dr Station", "To Marine Dr Station"},
+		{"17 Oak/To Marine Dr Station", "To Marine Dr Station"},
+		{"17 Oak – Downtown", "Downtown"},
+		{"17 Downtown", "Downtown"},
+		{"Oak: Central Station", "Central Station"},
+		{"017 Oak", ""},
+		{"Central Station", "Central Station"},
+		{"Oakridge Station", "Oakridge Station"},
+		{"Oak Street Station", "Oak Street Station"},
+		{"170 Express", "170 Express"},
+		{"", ""},
+	} {
+		if got := arrivalDestination(route, example.headsign); got != example.want {
+			t.Errorf("destination %q: got %q, want %q", example.headsign, got, example.want)
+		}
+	}
+}
+
+func TestArrivalHTMLIsEscapedAndHandlesLongOrMissingLabels(t *testing.T) {
+	var row, group strings.Builder
+	writeArrivalHTML(&row, `<script>alert("destination")</script>`, "14:08", `B204 <img src=x onerror=alert(1)>`, "estimated")
+	writeRouteHTML(&group, `Route <1> & "Express"`, row.String())
+	got := group.String()
+	for _, want := range []string{"Route &lt;1&gt; &amp; &#34;Express&#34;", "&lt;script&gt;", "Bus B204 &lt;img", ">14:08</div>", ">Live estimate</div>", "overflow-wrap:anywhere"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing escaped content or layout %q in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "<script>") || strings.Contains(got, "<img ") {
+		t.Fatalf("unescaped HTML: %s", got)
+	}
+	row.Reset()
+	writeArrivalHTML(&row, "", "14:20", "", "scheduled")
+	if !strings.Contains(row.String(), ">Arrival</div>") || strings.Contains(row.String(), ">Bus ") {
+		t.Fatalf("missing-label fallback: %s", row.String())
 	}
 }
