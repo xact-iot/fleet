@@ -1,6 +1,6 @@
 # Fleet tracking
 
-Fleet gtracking is an umbrella project for related more specialized applications. The apps currently are the bus information app and planned apps are 'uber for minibuses' and fleet minitoring.
+Fleet tracking is an umbrella project for related more specialized applications. The apps currently are the bus information app and planned apps are 'uber for minibuses' and fleet minitoring.
 
 ## Bus information
 Provides a low cost public information system for busses. A drivers mobile app provides bus location information with is show to operators and also provides bus positions and bus stop arrival times on a public web app.
