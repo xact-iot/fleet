@@ -3,6 +3,7 @@ package xact
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,5 +151,42 @@ func TestDeleteDeviceSessionUsesVehicleIDAndCarriesSession(t *testing.T) {
 	}
 	if event.Session != "trip-one" || event.DeviceName != "81207" || event.Operation != "delete" {
 		t.Fatalf("session delete payload: %#v", event)
+	}
+}
+
+func TestTemplatesPublishZonelessAndInstancesCarryTemplateName(t *testing.T) {
+	conn := &fakeRequester{reply: `{"status":"accepted"}`}
+	p, err := NewPublisher(conn, "default", "roseau")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := p.PublishTemplate(ctx, "PublicBus", map[string]map[string]any{"status": {"deviation": false}}); err != nil {
+		t.Fatal(err)
+	}
+	var event ingestEvent
+	if err := json.Unmarshal(conn.data, &event); err != nil {
+		t.Fatal(err)
+	}
+	if conn.subject != "xact.internal.ingest_request.default.Templates.PublicBus" || event.Zone != "" || event.DeviceType != TemplatesDeviceType || event.TagData.TemplateName != "" {
+		t.Fatalf("template routing: %s %+v", conn.subject, event)
+	}
+	if err := p.PublishDeviceWithTemplate(ctx, "PUBLIC_BUS.BUSES", "bus1", "Templates.PublicBus", map[string]map[string]any{"meta": {"online": true}}); err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		TagData map[string]any `json:"tag_data"`
+	}
+	if err := json.Unmarshal(conn.data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if conn.subject != "xact.internal.ingest_request.default.zone.roseau.PUBLIC_BUS.BUSES.bus1" || raw.TagData["TemplateName"] != "Templates.PublicBus" {
+		t.Fatalf("instance routing: %s %s", conn.subject, conn.data)
+	}
+	if err := p.PublishDeviceWithTemplate(ctx, "PUBLIC_BUS.BUSES", "bus1", "Templates.*", nil); err == nil {
+		t.Fatal("accepted wildcard template name")
+	}
+	if err := p.PublishDevice(ctx, "PUBLIC_BUS.BUSES", "bus1", nil); err != nil || strings.Contains(string(conn.data), "TemplateName") {
+		t.Fatalf("plain device carried a template: %v %s", err, conn.data)
 	}
 }

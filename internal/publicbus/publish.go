@@ -33,6 +33,8 @@ type snapshot struct {
 	Type   string                    `json:"type"`
 	ID     string                    `json:"id"`
 	Groups map[string]map[string]any `json:"groups"`
+	// Template is the RTDB template a bus device was last linked to.
+	Template string `json:"template,omitempty"`
 }
 
 func (a *App) Snapshots(now time.Time) []snapshot {
@@ -157,7 +159,7 @@ func (a *App) buildSnapshots(now time.Time) []snapshot {
 		groups["status"]["realtime_available"] = real
 		groups["status"]["stale"] = !real
 		groups["display"] = map[string]any{"arrivals_html": arrivalsHTML}
-		out = append(out, snapshot{stopDeviceType, stopDeviceID(st), groups})
+		out = append(out, snapshot{Type: stopDeviceType, ID: stopDeviceID(st), Groups: groups})
 	}
 	return append(out, a.busSnapshots(now)...)
 }
@@ -215,7 +217,7 @@ func (a *App) busSnapshots(now time.Time) []snapshot {
 				status["direction"] = *trip.Direction
 			}
 		}
-		out = append(out, snapshot{busDeviceType, track.DeviceName, groups})
+		out = append(out, snapshot{Type: busDeviceType, ID: track.DeviceName, Groups: groups})
 	}
 	return out
 }
@@ -264,6 +266,7 @@ func (a *App) publish(ctx context.Context, now time.Time, startup bool) (result 
 		progress = newStartupSyncLog()
 	}
 	defer func() { progress.finish(result) }()
+	a.ensureBusTemplate(ctx, time.Now())
 	a.mu.Lock()
 	err := a.advanceLocked(ctx, now)
 	a.mu.Unlock()
@@ -357,6 +360,9 @@ func (a *App) publishSnapshot(ctx context.Context, v snapshot, now time.Time, st
 	ack, previousHash, previousJSON, last := record.ack, record.hash, record.desired, record.at
 	var previous snapshot
 	previousOK := exists && json.Unmarshal([]byte(previousJSON), &previous) == nil
+	if v.Type == busDeviceType {
+		v.Template = a.busTemplateName(time.Now())
+	}
 	raw, _ := json.Marshal(v)
 	hash := businput.Hash(v)
 	refresh := !exists || now.UnixMilli()-last >= snapshotRefreshAfter(v)
@@ -365,7 +371,9 @@ func (a *App) publishSnapshot(ctx context.Context, v snapshot, now time.Time, st
 	}
 	groups := v.Groups
 	newSession := v.Type == busDeviceType && previousOK && previous.Groups["meta"]["session"] != v.Groups["meta"]["session"]
-	if !refresh && ack == previousHash && previousOK && !newSession {
+	// Resend every tag when a running bus is first linked so all of them relink.
+	relink := previousOK && previous.Template != v.Template
+	if !refresh && ack == previousHash && previousOK && !newSession && !relink {
 		groups = changedSnapshotGroups(previous, v)
 	}
 	if v.Type == busDeviceType {
@@ -393,7 +401,12 @@ func (a *App) publishSnapshot(ctx context.Context, v snapshot, now time.Time, st
 	} else {
 		a.runtime.set(key, record)
 	}
-	err := a.Publisher.PublishDevice(ctx, v.Type, v.ID, groups)
+	var err error
+	if publisher, ok := a.Publisher.(templatePublisher); ok && v.Template != "" {
+		err = publisher.PublishDeviceWithTemplate(ctx, v.Type, v.ID, v.Template, groups)
+	} else {
+		err = a.Publisher.PublishDevice(ctx, v.Type, v.ID, groups)
+	}
 	if err != nil {
 		a.mu.Lock()
 		a.engine.Counts["publish_failures"]++

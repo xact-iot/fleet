@@ -29,10 +29,16 @@ type Publisher struct {
 }
 
 type tagData struct {
-	Groups      map[string]map[string]any
-	DirectTags  map[string]any
-	TSUnixMilli int64
+	Groups       map[string]map[string]any
+	DirectTags   map[string]any
+	TSUnixMilli  int64
+	TemplateName string `json:",omitempty"`
 }
+
+// TemplatesDeviceType is the organisation-root branch holding reusable RTDB
+// device templates. Template names are relative to the organisation, so they
+// are always published without a zone.
+const TemplatesDeviceType = "Templates"
 
 type ingestEvent struct {
 	Operation  string  `json:"operation,omitempty"`
@@ -133,19 +139,38 @@ func (p *Publisher) Publish(ctx context.Context, v fleet.Vehicle) error {
 
 // PublishDevice sends an application-owned device snapshot through native XACT ingest.
 func (p *Publisher) PublishDevice(ctx context.Context, deviceType, id string, groups map[string]map[string]any) error {
+	return p.ingest(ctx, p.zone, deviceType, id, "", groups)
+}
+
+// PublishDeviceWithTemplate also links the device node to an RTDB template,
+// for example "Templates.PublicBus". Matching tags share the template's
+// pipeline, so limits, events and notifications are managed once.
+func (p *Publisher) PublishDeviceWithTemplate(ctx context.Context, deviceType, id, templateName string, groups map[string]map[string]any) error {
+	if templateName != "" && !validDeviceTypePath(templateName) {
+		return errors.New("invalid XACT template name")
+	}
+	return p.ingest(ctx, p.zone, deviceType, id, templateName, groups)
+}
+
+// PublishTemplate provisions or updates the template device Templates.<name>.
+func (p *Publisher) PublishTemplate(ctx context.Context, name string, groups map[string]map[string]any) error {
+	return p.ingest(ctx, "", TemplatesDeviceType, name, "", groups)
+}
+
+func (p *Publisher) ingest(ctx context.Context, zone, deviceType, id, templateName string, groups map[string]map[string]any) error {
 	if !validDeviceTypePath(deviceType) || !subjectToken.MatchString(id) || len(id) > 64 {
 		return errors.New("invalid XACT device identity")
 	}
 	subject := ingestPrefix + p.tenant
-	if p.zone != "" {
-		subject += ".zone." + p.zone
+	if zone != "" {
+		subject += ".zone." + zone
 	}
 	subject += "." + deviceType + "." + id
 	session := ""
 	if meta := groups["meta"]; meta != nil {
 		session, _ = meta["session"].(string)
 	}
-	raw, err := json.Marshal(ingestEvent{Session: session, Tenant: p.tenant, Zone: p.zone, DeviceType: deviceType, DeviceName: id, TagData: tagData{Groups: groups, TSUnixMilli: time.Now().UnixMilli()}})
+	raw, err := json.Marshal(ingestEvent{Session: session, Tenant: p.tenant, Zone: zone, DeviceType: deviceType, DeviceName: id, TagData: tagData{Groups: groups, TSUnixMilli: time.Now().UnixMilli(), TemplateName: templateName}})
 	if err != nil {
 		return err
 	}

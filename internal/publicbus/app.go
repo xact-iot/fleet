@@ -55,6 +55,7 @@ type App struct {
 	worker                                sync.WaitGroup
 	importMu                              sync.Mutex
 	publishMu                             sync.Mutex
+	busTemplate                           busTemplateState
 	syncNeeded                            chan struct{}
 	savedCompletions                      map[string]bool
 	recordedOutcomes                      map[string]string

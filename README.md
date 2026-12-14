@@ -1,5 +1,13 @@
-# Fleet tracking and public bus
+# Fleet tracking
 
+Fleet gtracking is an umbrella project for related more specialized applications. The apps currently are the bus information app and planned apps are 'uber for minibuses' and fleet minitoring.
+
+## Bus information
+Provides a low cost public information system for busses. A drivers mobile app provides bus location information with is show to operators and also provides bus positions and bus stop arrival times on a public web app.
+
+[Bus information explainer video](https://xact.twilightparadox.com/xact-tutorial/xact-bus-explainer-v2.mp4)
+
+## Repository contents
 This repository contains the current public bus application and two older fleet telemetry drivers. XACT provides the dashboard and Area Map; none of these processes serves a map page.
 
 The public bus application (`cmd/public-bus`) manages GTFS datasets, phone observations, ETAs, and XACT stop and vehicle devices. The [operator guide](docs/public-bus-operations.md), [database schema](docs/public-bus-database-implemented.md), and [input contract](docs/public-bus-input-contract.md) cover deployment and integration details. The generic XACT integration patch has been applied to the sibling XACT checkout and remains in `integration/` for review.

@@ -45,7 +45,7 @@ The production manifest in this repository contains only the application service
 ```json
 "services": [
   {"username":"app:public_bus","password_env":"PUBLIC_BUS_NATS_PASSWORD",
-   "publish":["xact.internal.ingest_request.default.PUBLIC_BUS.PUBLIC_BUS_STOP.*","xact.internal.ingest_request.default.PUBLIC_BUS.PUBLIC_BUS_ROUTE.*","xact.internal.ingest_request.default.PUBLIC_BUS.BUSES.*","xact.internal.delete_request.default.PUBLIC_BUS.BUSES.*","xact.app.v1.default.public_bus.default.ingest.*"],
+   "publish":["xact.internal.ingest_request.default.PUBLIC_BUS.PUBLIC_BUS_STOP.*","xact.internal.ingest_request.default.PUBLIC_BUS.PUBLIC_BUS_ROUTE.*","xact.internal.ingest_request.default.PUBLIC_BUS.BUSES.*","xact.internal.ingest_request.default.Templates.PublicBus","xact.internal.delete_request.default.PUBLIC_BUS.BUSES.*","xact.app.v1.default.public_bus.default.ingest.*"],
    "subscribe":["xact.app.v1.default.public_bus.default.request.*","xact.app.v1.default.public_bus.default.ingest.*","_INBOX.app_public_bus.>"]},
   {"username":"app:gtfs_feed","password_env":"GTFS_RT_NATS_PASSWORD",
    "publish":["xact.app.v1.default.public_bus.default.ingest.feed"],
@@ -110,6 +110,18 @@ Thresholds are provisional and should be tuned with driver observations. Support
 | `PUBLIC_BUS_RECOVERY_DURATION` | `30s` |
 
 Durations and distances must be positive, and the recovery corridor must be narrower than the deviation corridor. The inference flags can be disabled independently while inactivity removal remains enabled.
+
+### Bus template and actions
+
+Bus devices are instances of the RTDB template `Templates.PublicBus` rather than standalone devices. Every bus tag links to the matching template tag and shares its processing pipeline, so the actions taken when a bus has a problem are managed once on the template in XACT instead of on each trip's device. The first provisioning creates these default actions; each raises an event with no notification profile:
+
+| Template tag | Default action |
+| --- | --- |
+| `status.delay_seconds` | Alarm above 300 s late or below -180 s (early); event on return to schedule |
+| `status.deviation` | Alarm while the bus is off route; event when it is back on route |
+| `status.stale` | Alarm while the bus position is not updating; event when it resumes |
+
+Edit limits, severities and notification profiles on the `Templates.PublicBus` tags. The application records the template version in `config_value` (`kind='xact_template'`) and sends default actions again only when that version changes, so operator edits survive restarts. Each start resends the template's tags without actions so a reset RTDB still has a template to link to. The service needs the exact publish subject `xact.internal.ingest_request.default.Templates.PublicBus` (templates are organisation-relative and never use a zone). Without it the application logs that the template was not provisioned, retries every five minutes and publishes standalone bus devices. Buses already on a trip relink with one full publish once the template is ready. Template limit checks require the XACT server with per-leaf limit-check state; earlier servers mixed alarm transitions between buses that share a template.
 
 ### XACT rollout
 
